@@ -3,190 +3,332 @@
 ![Build](https://github.com/lemmingDev/ESP32-BLE-Gamepad/actions/workflows/main.yml/badge.svg)
 ![PlatformIO](https://github.com/lemmingDev/ESP32-BLE-Gamepad/actions/workflows/platformio.yml/badge.svg)
 
-Bluetooth LE Gamepad library for the ESP32
+Bluetooth LE Gamepad library for the ESP32. Supports three operating modes: Generic HID, SInput (SDL3 native), and XInput (Xbox emulation).
 
-## Supported boards
+## Supported Boards
+
 This library depends only on [NimBLE-Arduino](https://github.com/h2zero/NimBLE-Arduino) and has no chip-specific code, so it should work on any Espressif MCU with a BLE radio. The following are currently built and compile-tested in CI (see [main.yml](.github/workflows/main.yml)):
 
- - ESP32
- - ESP32-S3
- - ESP32-C3
- - ESP32-C6
+- ESP32
+- ESP32-S3
+- ESP32-C3
+- ESP32-C6
 
 Other BLE-capable variants (e.g. ESP32-C2, ESP32-H2) are likely to work too, but aren't currently covered by CI. Note that plain ESP32-S2 has no Bluetooth radio at all, so it can't run this library.
 
-## License
-Published under the MIT license. Please see license.txt.
+## Mode Comparison
 
-It would be great however if any improvements are fed back into this version.
+| Feature | Generic | SInput | XInput |
+|---------|:-------:|:------:|:------:|
+| Buttons | 1-128 | Up to 25 (face, shoulders, stick clicks, triggers, paddles, capture, touchpad clicks, power, misc) | 11 (A/B/X/Y/LB/RB/LS/RS/Select/Start/Home) |
+| Thumbsticks | 2 (configurable axes) | 2 (left/right) | 2 (left/right) |
+| Triggers | 2 (analog) | 2 (analog) | 2 (analog) |
+| D-pad | Up to 4 hat switches | 1 hat switch | 1 hat switch |
+| Gyroscope/Accelerometer | Via motion API | Via SInput IMU | No |
+| Touchpad | No | 1-2 touchpads | No |
+| Rumble | Via Output Report | ERM simulation | Strong/weak motors + trigger vibration |
+| Player LED | No | Yes (1-based index) | No |
+| RGB LED | No | Yes (24-bit color) | No |
+| Battery reporting | Yes (standard BLE) | Yes (SInput power state) | No |
+| SDL3 native recognition | No | Yes | No |
+| Windows XInput support | No | No | Yes |
+| Linux compatibility | Yes | Yes (SDL3 3.4+) | Yes (xpad driver) |
+| macOS compatibility | Yes (GCController) | Yes (GCController + SDL3) | Yes (GCController, native Xbox support since Big Sur) |
+| Android compatibility | Yes (different mapping) | No | No |
+| Configurable VID/PID | Yes | Fixed (0x2E8A/0x10C6) | Fixed (0x045E/0x02FD or 0x0B13) |
+| Use case | Custom apps, any OS | SDL3 games, Steam | Xbox-compatible games |
 
-## Features
+### Which mode should I use?
 
- - [x] Button press (128 buttons)
- - [x] Button release (128 buttons)
- - [x] Axes movement (6 axes (configurable resolution up to 16 bit) (x, y, z, rX, rY, rZ) --> In Windows usually (Left Thumb X, Left Thumb Y, Right Thumb X, Left Trigger, Right Trigger, Right Thumb Y))
- - [x] Gyroscope and Accelerometer
- - [x] Set battery percentage
- - [x] Set battery power state information using UUID 0x2A1A. Use nRF Connect on Android for example to see this information
- - [x] 2 Sliders (configurable resolution up to 16 bit) (Slider 1 and Slider 2)
- - [x] 4 point of view hats (ie. d-pad plus 3 other hat switches)
- - [x] Simulation controls (rudder, throttle, accelerator, brake, steering)
- - [x] Special buttons (start, select, menu, home, back, volume up, volume down, volume mute) all disabled by default
- - [x] Configurable HID descriptor
- - [x] Configurable VID and PID values
- - [x] Configurable BLE characteristics (name, manufacturer, model number, software revision, serial number, firmware revision, hardware revision)	
- - [x] Report optional battery level to host
- - [x] Uses efficient NimBLE bluetooth library
- - [x] HID Output Report function
- - [x] HID Feature Report function
- - [x] SInput (https://github.com/HandHeldLegend/SInput-HID) support for native SDL3 recognition -- buttons/axes and Player LED today. See [GattVsHid.md](GattVsHid.md) and the SInputPlayerLED example
- - [x] Functions available for force pairing/ignore current client and/or delete pairings
- - [x] Nordic UART Service (NUS) functionality at same time as gamepad. See examples
- - [x] Compatible with Windows
- - [x] Compatible with Android (Android OS maps default buttons / axes / hats slightly differently than Windows) (see notes)
- - [x] Compatible with Linux (limited testing)
- - [x] Compatible with MacOS X (limited testing)
- - [ ] Compatible with iOS (No - not even for accessibility switch - This is not a “Made for iPhone” (MFI) compatible device)
-                           (Use the Xinput fork suggested below which has been tested to work)
+- **Generic** -- Default. Works everywhere as a standard HID gamepad. Use this if you're building a custom app or need maximum configurability.
+- **SInput** -- Use this for SDL3 games, Steam, or any `SDL_GameController`-aware app. Gets you native recognition, rumble, player LED, RGB, IMU, and touchpad without per-VID/PID driver support.
+- **XInput** -- Use this for Windows games that expect an Xbox controller. **Windows users should use `GamepadMode::XInputSeriesX` (PID 0x0B13, Share button) for native XInput over BLE** — `XInputOneS` (PID 0x02FD) shows as Generic HID on Win11 22H2+ (WGI only allowlists Series X, One S is for `xpad<6.5`/broad compat, like Mystfit). Also works natively on macOS (Xbox controllers are supported since macOS Big Sur) and Linux (via `xpad` driver).
 
-## NimBLE
-Since version 3 of this library, the more efficient NimBLE library is used instead of the default BLE implementation
-Please use the library manager to install it, or get it from here: https://github.com/h2zero/NimBLE-Arduino
-Since version 3, this library also supports a configurable HID desciptor, which allows users to customise how the device presents itself to the OS (number of buttons, hats, axes, sliders, simulation controls etc).
-See the examples for guidance.
+> **Note on VID/PID**: SInput and XInput modes automatically set a specific USB Vendor ID and Product ID that host drivers expect. **Do not override `setVid()`/`setPid()` in these modes** — the host OS identifies the device by VID/PID and loads the matching driver (SDL's SInput driver for `0x2E8A:0x10C6`, Xbox drivers for `0x045E:*`). Changing the VID/PID silently breaks driver recognition. `setVid()`/`setPid()` are only intended for Generic mode, where any VID/PID is fine.
 
-## POSSIBLE BREAKING CHANGES - PLEASE READ
-A large code rebase (configuration class) along with some extra features (start, select, menu, home, back, volume up, volume down and volume mute buttons) has been committed thanks to @dexterdy
+## Quick Start
 
-Since version 5 of this library, the axes and simulation controls have configurable min and max values
-The decision was made to set defaults to 0 for minimum and 32767 for maximum (previously -32767 to 32767)
-This was due to the fact that non-Windows operating systems and some online web-based game controller testers didn't play well with negative numbers. Existing sketches should take note, and see the DrivingControllerTest example for how to set back to -32767 if wanted
+### Generic Mode (default)
 
-This version endeavors to be compatible with the latest released version of NimBLE-Arduino through the Arduino Library Manager; currently version 2.2.1 at the time of this writing; --> https://github.com/h2zero/NimBLE-Arduino/releases/tag/2.2.1
-
-setAxes accepts axes in the order (x, y, z, rx, ry, rz)
-setHIDAxes accepts them in the order (x, y, z, rz, rx, ry)
-
-Please see updated examples
-
-## Installation
-- (Make sure you can use the ESP32 with the Arduino IDE. [Instructions can be found here.](https://github.com/espressif/arduino-esp32#installation-instructions))
-- [Download the latest release of this library from the release page.](https://github.com/lemmingDev/ESP32-BLE-Gamepad/releases)
-- In the Arduino IDE go to "Sketch" -> "Include Library" -> "Add .ZIP Library..." and select the file you just downloaded.
-- In the Arduino IDE go to "Tools" -> "Manage Libraries..." -> Filter for "NimBLE-Arduino" by h2zero and install.
-- You can now go to "File" -> "Examples" -> "ESP32 BLE Gamepad" and select an example to get started.
-
-## Example
-
-``` C++
-/*
- * This example turns the ESP32 into a Bluetooth LE gamepad that presses buttons and moves axis
- *
- * At the moment we are using the default settings, but they can be canged using a BleGamepadConfig instance as parameter for the begin function.
- *
- * Possible buttons are:
- * BUTTON_1 through to BUTTON_16
- * (16 buttons by default. Library can be configured to use up to 128)
- *
- * Possible DPAD/HAT switch position values are:
- * DPAD_CENTERED, DPAD_UP, DPAD_UP_RIGHT, DPAD_RIGHT, DPAD_DOWN_RIGHT, DPAD_DOWN, DPAD_DOWN_LEFT, DPAD_LEFT, DPAD_UP_LEFT
- * (or HAT_CENTERED, HAT_UP etc)
- *
- * bleGamepad.setAxes sets all axes at once. There are a few:
- * (x axis, y axis, z axis, rx axis, ry axis, rz axis, slider 1, slider 2)
- *
- * Alternatively, bleGamepad.setHIDAxes sets all axes at once. in the order of:
- * (x axis, y axis, z axis, rz axis, ry axis, rz axis, slider 1, slider 2)  <- order HID report is actually given in
- *
- * Library can also be configured to support up to 5 simulation controls
- * (rudder, throttle, accelerator, brake, steering), but they are not enabled by default.
- *
- * Library can also be configured to support different function buttons
- * (start, select, menu, home, back, volume increase, volume decrease, volume mute)
- * start and select are enabled by default
- */
-
-#include <Arduino.h>
+```cpp
 #include <BleGamepad.h>
 
 BleGamepad bleGamepad;
 
-void setup()
-{
-    Serial.begin(115200);
-    Serial.println("Starting BLE work!");
-    bleGamepad.begin();
-    // The default bleGamepad.begin() above enables 16 buttons, all axes, one hat, and no simulation controls or special buttons
+void setup() {
+  bleGamepad.begin(); // 16 buttons, all axes, 1 hat
 }
 
-void loop()
-{
-    if (bleGamepad.isConnected())
-    {
-        Serial.println("Press buttons 5, 16 and start. Move all enabled axes to max. Set DPAD (hat 1) to down right.");
-        bleGamepad.press(BUTTON_5);
-        bleGamepad.press(BUTTON_16);
-        bleGamepad.pressStart();
-        bleGamepad.setAxes(32767, 32767, 32767, 32767, 32767, 32767, 32767, 32767);       //(X, Y, Z, RX, RY, RZ)
-        //bleGamepad.setHIDAxes(32767, 32767, 32767, 32767, 32767, 32767, 32767, 32767);  //(X, Y, Z, RZ, RX, RY)
-        bleGamepad.setHat1(HAT_DOWN_RIGHT);
-        // All axes, sliders, hats etc can also be set independently. See the IndividualAxes.ino example
-        delay(500);
-
-        Serial.println("Release button 5 and start. Move all axes to min. Set DPAD (hat 1) to centred.");
-        bleGamepad.release(BUTTON_5);
-        bleGamepad.releaseStart();
-        bleGamepad.setHat1(HAT_CENTERED);
-        bleGamepad.setAxes(0, 0, 0, 0, 0, 0, 0, 0);           //(X, Y, Z, RX, RY, RZ)
-        //bleGamepad.setHIDAxes(0, 0, 0, 0, 0, 0, 0, 0);      //(X, Y, Z, RZ, RX, RY)
-        delay(500);
-    }
+void loop() {
+  if (bleGamepad.isConnected()) {
+    bleGamepad.press(BUTTON_1);
+    bleGamepad.sendReport();
+    delay(500);
+    bleGamepad.release(BUTTON_1);
+    bleGamepad.sendReport();
+    delay(500);
+  }
 }
-
 ```
-By default, reports are sent on every button press/release or axis/slider/hat/simulation movement, however this can be disabled, and then you manually call sendReport on the gamepad instance as shown in the IndividualAxes.ino example.
 
-VID and PID values can be set. See TestAll.ino for example.
+### SInput Mode
 
-There is also Bluetooth specific information that you can use (optional):
+```cpp
+#include <BleGamepad.h>
 
-Instead of `BleGamepad bleGamepad;` you can do `BleGamepad bleGamepad("Bluetooth Device Name", "Bluetooth Device Manufacturer", 100);`.
-The third parameter is the initial battery level of your device.
-By default the battery level will be set to 100%, the device name will be `ESP32 BLE Gamepad` and the manufacturer will be `Espressif`.
+BleGamepad bleGamepad;
+BleGamepadConfiguration config;
 
-Battery level can be set during operation by calling, for example, bleGamepad.setBatteryLevel(80);
-Update sent on next gamepad update if auto reporting is not enabled
+void setup() {
+  config.setGamepadMode(GamepadMode::SInput);
+  config.setEnableRumble(true);
+  bleGamepad.begin(&config);
+}
 
+void loop() {
+  if (bleGamepad.isConnected()) {
+    bleGamepad.press(BUTTON_1);
+    bleGamepad.sendReport();
+
+    if (bleGamepad.isRumbleReceived()) {
+      Serial.printf("Rumble: weak=%d strong=%d\n",
+                    bleGamepad.getRumbleLeftAmplitude(),
+                    bleGamepad.getRumbleRightAmplitude());
+    }
+    delay(10);
+  }
+}
+```
+
+### XInput Mode
+
+```cpp
+#include <BleGamepad.h>
+
+BleGamepad bleGamepad;
+BleGamepadConfiguration config;
+
+void setup() {
+  config.setGamepadMode(GamepadMode::XInputSeriesX);
+  bleGamepad.begin(&config);
+}
+
+void loop() {
+  if (bleGamepad.isConnected()) {
+    bleGamepad.press(BUTTON_1); // A
+    bleGamepad.sendReport();
+
+    if (bleGamepad.isXInputRumbleReceived()) {
+      Serial.printf("Rumble: strong=%d weak=%d\n",
+                    bleGamepad.getXInputStrongMotor(),
+                    bleGamepad.getXInputWeakMotor());
+    }
+    delay(10);
+  }
+}
+```
+
+## Installation
+
+1. Make sure you can use the ESP32 with the Arduino IDE. [Instructions can be found here.](https://github.com/espressif/arduino-esp32#installation-instructions)
+2. [Download the latest release of this library from the release page.](https://github.com/lemmingDev/ESP32-BLE-Gamepad/releases)
+3. In the Arduino IDE go to "Sketch" -> "Include Library" -> "Add .ZIP Library..." and select the file you just downloaded.
+4. In the Arduino IDE go to "Tools" -> "Manage Libraries..." -> Filter for "NimBLE-Arduino" by h2zero and install.
+5. (Optional, only for the `examples/NuS/` sketches) Install "NuS-NimBLE-Serial" by afpineda from the Library Manager as well.
+6. You can now go to "File" -> "Examples" -> "ESP32 BLE Gamepad" and select an example to get started.
+
+PlatformIO: add `h2zero/NimBLE-Arduino` to your `lib_deps` and `esp32:esp32` to your platform.
+
+## Examples
+
+### Generic Examples
+| Example | Description |
+|---------|-------------|
+| [Gamepad](examples/Generic/Gamepad/Gamepad.ino) | Basic button presses and axis movement |
+| [IndividualAxes](examples/Generic/IndividualAxes/IndividualAxes.ino) | Set each axis independently |
+| [TestAll](examples/Generic/TestAll/TestAll.ino) | Exercise all features |
+| [FlightControllerTest](examples/Generic/FlightControllerTest/FlightControllerTest.ino) | Flight controller with simulation controls |
+| [DrivingControllerTest](examples/Generic/DrivingControllerTest/DrivingControllerTest.ino) | Driving controller with steering/brake/accelerator |
+| [MotionController](examples/Generic/MotionController/MotionController.ino) | Gyroscope and accelerometer |
+| [PotAsAxis](examples/Generic/PotAsAxis/PotAsAxis.ino) | Map analog pot to axis |
+| [SpecialButtons](examples/Generic/SpecialButtons/SpecialButtons.ino) | Start, Select, Home, etc. |
+| [TestFeatureReports](examples/Generic/TestFeatureReports/TestFeatureReports.ino) | HID Feature Report exchange |
+| [TestReceivingOutputReport](examples/Generic/TestReceivingOutputReport/TestReceivingOutputReport.ino) | Receive HID Output Reports |
+| [MultipleButtons](examples/Generic/MultipleButtons/MultipleButtons.ino) | Multiple simultaneous buttons |
+| [MultipleButtonsAndHats](examples/Generic/MultipleButtonsAndHats/MultipleButtonsAndHats.ino) | Multiple buttons and hat switches |
+| [CharacteristicsConfiguration](examples/Generic/CharacteristicsConfiguration/CharacteristicsConfiguration.ino) | Custom BLE characteristics |
+| [Keypad4x4](examples/Generic/Keypad4x4/Keypad4x4.ino) | 4x4 keypad as buttons |
+| [ForcePairingMode](examples/Generic/ForcePairingMode/ForcePairingMode.ino) | Force re-pairing |
+| [GetPeerInfo](examples/Generic/GetPeerInfo/GetPeerInfo.ino) | Query connected peer |
+| [SetBatteryLevel](examples/Generic/SetBatteryLevel/SetBatteryLevel.ino) | Set battery percentage |
+| [SetBatteryPowerState](examples/Generic/SetBatteryPowerState/SetBatteryPowerState.ino) | Set battery power state |
+| [SingleButton](examples/Generic/SingleButton/SingleButton.ino) | Single button debounce |
+| [SingleButtonDebounce](examples/Generic/SingleButtonDebounce/SingleButtonDebounce.ino) | Debounced single button |
+| [MultipleButtonsDebounce](examples/Generic/MultipleButtonsDebounce/MultipleButtonsDebounce.ino) | Debounced multiple buttons |
+| [Fightstick](examples/Generic/Fightstick/Fightstick.ino) | Fightstick layout |
+
+### SInput Examples
+| Example | Description |
+|---------|-------------|
+| [SInputRumble](examples/SInput/SInputRumble/SInputRumble.ino) | Rumble/vibration reception |
+| [SInputPlayerLED](examples/SInput/SInputPlayerLED/SInputPlayerLED.ino) | Player LED assignment |
+| [SInputRGB](examples/SInput/SInputRGB/SInputRGB.ino) | RGB LED via discrete PWM pins |
+| [SInputRGB_NeoPixel](examples/SInput/SInputRGB_NeoPixel/SInputRGB_NeoPixel.ino) | RGB LED via WS2812/NeoPixel strip |
+| [SInputIMU](examples/SInput/SInputIMU/SInputIMU.ino) | Gyroscope and accelerometer |
+| [SInputTouchpad](examples/SInput/SInputTouchpad/SInputTouchpad.ino) | Dual touchpad input |
+| [SInputBattery](examples/SInput/SInputBattery/SInputBattery.ino) | Battery level reporting |
+| [SInputFullGamepad](examples/SInput/SInputFullGamepad/SInputFullGamepad.ino) | All features combined |
+
+### XInput Examples
+| Example | Description |
+|---------|-------------|
+| [XInputOneS](examples/XInput/XInputOneS/XInputOneS.ino) | Xbox One S mode with rumble |
+| [XInputSeriesX](examples/XInput/XInputSeriesX/XInputSeriesX.ino) | Xbox Series X mode with Share button |
+| [XInputAllTest](examples/XInput/XInputAllTest/XInputAllTest.ino) | Cycles every Xbox input for 1:1 host comparison |
+
+### NuS Examples (require [NuS-NimBLE-Serial](https://github.com/afpineda/NuS-NimBLE-Serial))
+| Example | Description |
+|---------|-------------|
+| [NuSSerialDiag](examples/NuS/NuSSerialDiag/NuSSerialDiag.ino) | Connection diagnostics over BLE serial (replaces removed `Diagnostics`) |
+| [NuSGenericBridge](examples/NuS/NuSGenericBridge/NuSGenericBridge.ino) | Drive a Generic pad from a BLE terminal (pure defaults) |
+| [NuSGenericAdvanced](examples/NuS/NuSGenericAdvanced/NuSGenericAdvanced.ino) | Generic bridge + start/select specials and HID output/feature reports |
+| [NuSSInputBridge](examples/NuS/NuSSInputBridge/NuSSInputBridge.ino) | Drive an SInput pad from a BLE terminal, surface player LED/rumble/RGB |
+| [NuSXInputBridge](examples/NuS/NuSXInputBridge/NuSXInputBridge.ino) | Drive an Xbox pad from a BLE terminal, surface host rumble |
+
+See [examples/NuS/README.md](examples/NuS/README.md) and [docs/NuSCompatibility.md](docs/NuSCompatibility.md).
+
+## OS Compatibility
+
+### Windows
+
+- **Generic mode**: Recognized as a standard HID gamepad via `hid-generic`. Works in DirectInput-compatible games and any app using `hidapi`.
+- **XInput mode**: Recognized natively as an Xbox controller. Works in all XInput-compatible games (virtually every modern Windows game with controller support). Shows as "Xbox Wireless Controller" in Settings > Bluetooth & devices > Controllers.
+- **SInput mode**: Recognized as a HID gamepad. Works in Steam via SDL3.
+
+### Linux
+
+- **Generic mode**: BlueZ bridges the device into the kernel via `uhid`, creating `/dev/hidraw*`, `/dev/input/js*`, and `/dev/input/event*` nodes. Recognized by `jstest`, `evtest`, SDL, and any game using the Linux joystick or evdev subsystems.
+- **XInput mode**: Works via the `xpad` kernel driver, included in most distributions. The device appears as a standard Xbox controller. Share button requires Linux 6.5+ (Series X PID).
+- **SInput mode**: Recognized via SDL3's HIDAPI SInput driver (SDL 3.4+). Steam uses SDL3 and recognizes the device natively.
+
+For detailed Linux testing (pairing, udev rules, hidapi, monitoring), see [LinuxHIDTesting.md](LinuxHIDTesting.md).
+
+### macOS
+
+- **Generic mode**: Recognized as a Bluetooth HID gamepad. Works via Apple's `GCController` (GameController framework) and `IOHIDManager`. Any game or emulator supporting GCController will detect it.
+- **XInput mode**: macOS natively supports Xbox Wireless Controllers with Bluetooth (since macOS Big Sur 11.0). The device appears as "Xbox Wireless Controller" and works via `GCController`. Rumble is supported via GCController haptics. No driver needed.
+- **SInput mode**: Recognized as a Bluetooth HID gamepad. Works via `GCController` and SDL3 (3.4+) on macOS.
+
+| macOS Version | Xbox Controller Support |
+|---|---|
+| Big Sur (11.0)+ | Xbox One S via Bluetooth |
+| Monterey (12.0)+ | GCController framework |
+| Ventura (13.0)+ | Improved mapping |
+| Sonoma (14.0)+ | Rumble via GCController haptics |
+| Sequoia (15.0)+ | Wired Xbox support (USB-C) |
+| Tahoe (26.0)+ | Current |
+
+### Android
+
+- **Generic mode only**: Works as a HID gamepad. Triggers are mapped to GAS/BRAKE instead of standard trigger axes. Right thumbstick may use z/rx instead of z/rz. See [GenericMode.md](docs/GenericMode.md#android-axis-mapping) for details.
+- **SInput and XInput modes**: Not supported on Android.
+
+### Steam (All Platforms)
+
+Steam has built-in SDL3 support and recognizes gamepads automatically. Each mode works differently in Steam:
+
+| Mode | Steam Recognition | What You Get |
+|---|---|---|
+| **Generic** | Detected as generic gamepad | Basic input; may need manual button mapping in Steam Input |
+| **SInput** | Native `SDL_GameController` | Automatic mapping, rumble, player LED, IMU, touchpad -- no configuration needed |
+| **XInput** | Recognized as Xbox controller | Automatic mapping on Windows/Linux; macOS via GCController |
+
+**Recommendation**: Use **SInput mode** for Steam. It gets you native recognition with full feature support (rumble, IMU, touchpad) without per-game configuration. Steam ships with SDL3 and handles the SInput driver automatically.
+
+If you prefer XInput mode, Steam Input maps Xbox controllers by default -- it will work, but you won't get IMU/touchpad/rumble via the SInput protocol (you'll get Xbox-style rumble instead).
+
+## Deep Dives
+
+- **[Generic Mode](docs/GenericMode.md)** -- Full protocol reference, HID descriptor, configuration, API
+- **[SInput Mode](docs/SInputMode.md)** -- SInput protocol, SDL3 integration, touchpad, IMU, haptics, RGB
+- **[XInput Mode](docs/XInputMode.md)** -- Xbox emulation protocol, rumble, PID differences
+- **[GATT vs HID-over-GATT](GattVsHid.md)** -- Architecture, how SDL/game engines reach each service
+- **[NuS Compatibility](docs/NuSCompatibility.md)** -- Using this library alongside NuS-NimBLE-Serial for a BLE serial side channel
+- **[Linux HID Testing](LinuxHIDTesting.md)** -- Testing with hidraw/hidapi on Linux
+- **[Troubleshooting Guide](TroubleshootingGuide.md)** -- Common issues and fixes
+
+## NimBLE
+
+Since version 3 of this library, the more efficient NimBLE library is used instead of the default BLE implementation. Please use the library manager to install it, or get it from here: https://github.com/h2zero/NimBLE-Arduino
+
+Since version 3, this library also supports a configurable HID descriptor, which allows users to customise how the device presents itself to the OS (number of buttons, hats, axes, sliders, simulation controls etc). See the examples for guidance.
+
+This version endeavors to be compatible with the latest released version of NimBLE-Arduino through the Arduino Library Manager.
+
+## License
+
+Published under the MIT license. Please see license.txt.
+
+It would be great however if any improvements are fed back into this version.
+
+The `examples/NuS/` sketches and `docs/NuSCompatibility.md` build on the third-party
+[NuS-NimBLE-Serial](https://github.com/afpineda/NuS-NimBLE-Serial) library by Ángel Fernández Pineda,
+which is licensed separately under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)
+(see the attribution notice in license.txt). That license covers the NuS library itself, not this library.
 
 ## Troubleshooting Guide
+
 Troubleshooting guide and suggestions can be found in [TroubleshootingGuide](TroubleshootingGuide.md)
 
-## Testing on Linux
-For testing Input/Output/Feature Reports on Linux (Ubuntu/Debian) via the OS's HID subsystem, see [LinuxHIDTesting](LinuxHIDTesting.md)
+## Testing Your Gamepad
+
+### Cross-Platform Gamepad Testers
+
+These free tools visualize all gamepad inputs (buttons, axes, triggers, D-pad) in real time and work on Windows, macOS, and Linux:
+
+| Tool | Platform | Source | Notes |
+|------|----------|--------|-------|
+| [HIDTester](https://github.com/rhunecke/HIDTester) | Windows, macOS, Linux | [Source](https://github.com/rhunecke/HIDTester) | Lightweight, no install needed. Shows buttons, axes, D-pad, deadzone analysis, signal curves, polling rate. Built on SDL3. |
+| [Gamepad_Tester](https://github.com/zoltcode/Gamepad_Tester) | Windows, macOS, Linux | [Source](https://github.com/zoltcode/Gamepad_Tester) | C++23/SDL3/ImGui. Latency measurement, polling rate analysis, rumble testing, input visualization. Pre-built binaries available. |
+| [gamepad-tester.net](https://gamepad-tester.net) | Browser (all OS) | N/A | Browser-based, no install. Works in Chrome/Edge/Firefox. Shows all buttons/axes/triggers. |
+
+Both HIDTester and Gamepad_Tester are built on SDL3, so they recognize SInput controllers natively (VID `0x2E8A`/PID `0x10C6`) and map buttons/axes correctly. The browser-based tester works with any mode but shows raw button indices instead of named buttons.
+
+### Platform-Specific Testing
+
+- **Linux**: See [LinuxHIDTesting.md](LinuxHIDTesting.md) for testing Input/Output/Feature Reports via hidraw/hidapi, `jstest`, and `evtest`.
+- **macOS**: Gamepad appears in System Settings > Bluetooth. Use Chrome or Firefox for browser-based testing (Safari has partial Gamepad API support).
+- **Windows**: Gamepad appears in Settings > Bluetooth & devices > Controllers. Use [HIDTester](https://github.com/rhunecke/HIDTester) or [Gamepad_Tester](https://github.com/zoltcode/Gamepad_Tester) for detailed input visualization.
+
+### Hardware-in-the-Loop Testing (HIL)
+
+[ESP32-BLE-Gamepad-HIL](https://github.com/LeeNX/ESP32-BLE-Gamepad-HIL) is a hardware-in-the-loop test rig that automates end-to-end validation of the library. An ESP32 runs test firmware; the harness drives it over USB serial and asserts the resulting BLE HID behavior on a Linux host (typically a Raspberry Pi). It tests:
+
+- **Buttons** — every configured button produces one distinct evdev key event
+- **Axes** — each axis maps to the correct ABS code with exact min/centre/max endpoints
+- **Hats** — 8 directions + centre
+- **HID descriptor** — golden file comparison per profile
+- **Device Information / PnP / Battery** — GATT service validation
+- **Feature / Output reports** — bidirectional round-trip
+- **Latency / throughput** — ~18.6ms median button press, burst testing
+
+The rig uses a builder/tester split (builder needs PlatformIO; tester needs only esptool + pytest) and runs in CI via GitHub Actions + Tailscale SSH. See the [HIL README](https://github.com/LeeNX/ESP32-BLE-Gamepad-HIL) for setup instructions.
 
 ## GATT vs HID-over-GATT
+
 For an explanation of how this library's HID Service and NUS service differ, how SDL/game engines and the Linux input stack actually reach each one, and how to extend it with features like rumble or RGB/player LEDs, see [GattVsHid](GattVsHid.md)
 
-For the hardware-in-the-loop test rig — running the real firmware on an ESP32, pairing it to a Linux host, and asserting every button/axis/hat/special, the GATT/Device-Information values, battery and power state, plus polling-rate/latency benchmarks — see [HilTesting](HilTesting.md)
-
-## Credits
-Credits to [T-vK](https://github.com/T-vK) as this library is based on his ESP32-BLE-Mouse library (https://github.com/T-vK/ESP32-BLE-Mouse) that he provided.
-
-Credits to [chegewara](https://github.com/chegewara) as the ESP32-BLE-Mouse library is based on [this piece of code](https://github.com/nkolban/esp32-snippets/issues/230#issuecomment-473135679) that he provided.
-
-Credits to [wakwak-koba](https://github.com/wakwak-koba) for the NimBLE [code](https://github.com/wakwak-koba/ESP32-NimBLE-Gamepad) that he provided.
-
 ## Notes
-This library allows you to make the ESP32 act as a Bluetooth Gamepad and control what it does.  
-Relies on [NimBLE-Arduino](https://github.com/h2zero/NimBLE-Arduino)
 
-Use [this](http://www.planetpointy.co.uk/joystick-test-application/) Windows test app to test/see all of the buttons
-Ensure you have Direct X 9 installed
+This library allows you to make the ESP32 act as a Bluetooth Gamepad and control what it does. Relies on [NimBLE-Arduino](https://github.com/h2zero/NimBLE-Arduino)
 
-Gamepads desgined for Android use a different button mapping. This effects analog triggers, where the standard left and right trigger axes are not detected.
-Android calls the HID report for right trigger `"GAS"` and left trigger `"BRAKE"`. Enabling the `"Accelerator"` and `"Brake"` simulation controls allows them to be used instead of right and left trigger.
+For Windows testing, use [HIDTester](https://github.com/rhunecke/HIDTester) or [Gamepad_Tester](https://github.com/zoltcode/Gamepad_Tester) — both are cross-platform and don't require DirectX.
+
+Gamepads designed for Android use a different button mapping. This affects analog triggers, where the standard left and right trigger axes are not detected. Android calls the HID report for right trigger `"GAS"` and left trigger `"BRAKE"`. Enabling the `"Accelerator"` and `"Brake"` simulation controls allows them to be used instead of right and left trigger.
 
 Right thumbstick on Windows is usually z, rz, whereas on Android, this may be z, rx, so you may want to set them separately with setZ and setRX, instead of using setRightThumb(z, rz), or use setRightThumbAndroid(z, rx)
+
+For the most consistent behavior across Windows, macOS, and Linux, use **XInput mode** (emulates an Xbox controller — universally recognized by games and OSes) or **SInput mode** (native SDL3 support with full button/axis/rumble/RGB mapping). Generic mode relies on each OS's HID stack to interpret the descriptor, so axis ordering, trigger behavior, and button naming can vary between platforms and drivers. See [XInputMode.md](docs/XInputMode.md) and [SInputMode.md](docs/SInputMode.md) for setup details.
 
 You might also be interested in:
 - [ESP32-BLE-Mouse](https://github.com/T-vK/ESP32-BLE-Mouse)
@@ -197,3 +339,15 @@ or the NimBLE versions at
 
 - [ESP32-NimBLE-Mouse](https://github.com/wakwak-koba/ESP32-NimBLE-Mouse)
 - [ESP32-NimBLE-Keyboard](https://github.com/wakwak-koba/ESP32-NimBLE-Keyboard)
+
+## Credits
+
+Credits to [T-vK](https://github.com/T-vK) as this library is based on his ESP32-BLE-Mouse library (https://github.com/T-vK/ESP32-BLE-Mouse) that he provided.
+
+Credits to [chegewara](https://github.com/chegewara) as the ESP32-BLE-Mouse library is based on [this piece of code](https://github.com/nkolban/esp32-snippets/issues/230#issuecomment-473135679) that he provided.
+
+Credits to [wakwak-koba](https://github.com/wakwak-koba) for the NimBLE [code](https://github.com/wakwak-koba/ESP32-NimBLE-Gamepad) that he provided.
+
+Credits to [LeeNX](https://github.com/LeeNX) for the initial SInput research, pull requests, extensive help with GitHub issues, and building the [ESP32-BLE-Gamepad-HIL](https://github.com/LeeNX/ESP32-BLE-Gamepad-HIL) hardware-in-the-loop test rig. Their contributions were instrumental in driving the SInput implementation forward and keeping the project moving.
+
+Credits to [Mystfit](https://github.com/Mystfit) for the [ESP32-BLE-CompositeHID](https://github.com/Mystfit/ESP32-BLE-CompositeHID) library, which served as a reference for the XInput implementation and Xbox HID descriptors.

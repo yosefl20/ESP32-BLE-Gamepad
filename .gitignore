@@ -36,11 +36,24 @@ desktop.ini
 *~
 
 # ========================
-# Python (test scripts, e.g. examples/SInputPlayerLED)
+# .NET host_test artifacts (XInputTest.exe)
+# ========================
+examples/XInput/XInputAllTest/host_test/*.exe
+examples/XInput/XInputAllTest/host_test/*.dll
+examples/XInput/XInputAllTest/host_test/*.pdb
+examples/XInput/XInputAllTest/host_test/*.deps.json
+examples/XInput/XInputAllTest/host_test/*.runtimeconfig.json
+bin/
+obj/
+
+# ========================
+# Python (test scripts, e.g. examples/SInput/SInputPlayerLED)
 # ========================
 __pycache__/
 *.pyc
 .venv/
 
+# ========================
 # hardware-in-the-loop run output pulled back by scripts/hil.sh
+# ========================
 hil-results/

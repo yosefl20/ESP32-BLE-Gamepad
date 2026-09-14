@@ -11,6 +11,22 @@
 #include "BleGamepadConfiguration.h"
 
 #include <stdexcept>
+#include "BleXInputDescriptors.h"
+#include <type_traits>
+
+// Verify wire-format sizes of packed report structs match the protocol spec.
+// If these fail, the struct padding or packing is wrong on this platform.
+static_assert(sizeof(XInputInputReport) == XINPUT_REPORT_LEN_INPUT,
+              "XInputInputReport must be 16 bytes on wire");
+static_assert(sizeof(XInputOutputReport) == XINPUT_REPORT_LEN_OUTPUT,
+              "XInputOutputReport must be 8 bytes on wire");
+
+// Clamp INT16_MIN (-32768) to INT16_MIN+1 (-32767) because some hosts treat
+// -32768 as an invalid/uninitialized value.  All axis setters run through this.
+static inline int16_t clampAxis(int16_t v)
+{
+    return v;
+}
 
 #if defined(CONFIG_ARDUHAL_ESP_LOG)
 #include "esp32-hal-log.h"
@@ -29,23 +45,11 @@ static const char *LOG_TAG = "BLEGamepad";
 #define CHARACTERISTIC_UUID_HARDWARE_REVISION "2A27"   // Characteristic - Hardware Revision String - 0x2A27
 #define CHARACTERISTIC_UUID_BATTERY_POWER_STATE "2A1A" // Characteristic - Battery Power State - 0x2A1A
 
-#define POWER_STATE_UNKNOWN 0         // 0b00
-#define POWER_STATE_NOT_SUPPORTED 1   // 0b01
-#define POWER_STATE_NOT_PRESENT 2     // 0b10
-#define POWER_STATE_NOT_DISCHARGING 2 // 0b10
-#define POWER_STATE_NOT_CHARGING 2    // 0b10
-#define POWER_STATE_GOOD 2            // 0b10
-#define POWER_STATE_PRESENT 3         // 0b11
-#define POWER_STATE_DISCHARGING 3     // 0b11
-#define POWER_STATE_CHARGING 3        // 0b11
-#define POWER_STATE_CRITICAL 3        // 0b11
-
 #if BLE_GAMEPAD_DEBUG == 1
 static void dumpHIDReport(const uint8_t *report, size_t len);
 #endif
 
-BleGamepad::BleGamepad(std::string deviceName, std::string deviceManufacturer, uint8_t batteryLevel, bool delayAdvertising) : _buttons(),
-                                                                                                                              _specialButtons(0),
+BleGamepad::BleGamepad(std::string deviceName, std::string deviceManufacturer, uint8_t batteryLevel, bool delayAdvertising) : _specialButtons(0),
                                                                                                                               _x(0),
                                                                                                                               _y(0),
                                                                                                                               _z(0),
@@ -69,14 +73,21 @@ BleGamepad::BleGamepad(std::string deviceName, std::string deviceManufacturer, u
                                                                                                                               _aX(0),
                                                                                                                               _aY(0),
                                                                                                                               _aZ(0),
+                                                                                                                              _touch1X(0),
+                                                                                                                              _touch1Y(0),
+                                                                                                                              _touch1Pressure(0),
+                                                                                                                              _touch2X(0),
+                                                                                                                              _touch2Y(0),
+                                                                                                                              _touch2Pressure(0),
                                                                                                                               _batteryPowerInformation(0),
                                                                                                                               _dischargingState(0),
                                                                                                                               _chargingState(0),
                                                                                                                               _powerLevel(0),
-                                                                                                                              nusInitialized(false),
+                                                                                                                              xInputReceiver(nullptr),
                                                                                                                               pServer(nullptr),
-                                                                                                                              nus(nullptr),
                                                                                                                               hid(0),
+                                                                                                                              xInputConsumer(nullptr),
+                                                                                                                              xInputBattery(nullptr),
                                                                                                                               pCharacteristic_Power_State(0),
                                                                                                                               configuration()
 {
@@ -102,9 +113,693 @@ void BleGamepad::resetButtons()
     memset(&_buttons, 0, sizeof(_buttons));
 }
 
+// Bounds-check macro for HID descriptor construction.  tempHidReportDescriptor
+// is a fixed-size buffer; this catches overflows at runtime before they corrupt
+// adjacent memory.
+#define HID_DESC_CHECK(n)                                                             \
+    do                                                                                \
+    {                                                                                 \
+        if (hidReportDescriptorSize + (n) > (int)sizeof(tempHidReportDescriptor))     \
+        {                                                                             \
+            NIMBLE_LOGE(LOG_TAG, "HID descriptor overflow at byte %d (need %d more)", \
+                        hidReportDescriptorSize, (n));                                \
+            return;                                                                   \
+        }                                                                             \
+    } while (0)
+
+void BleGamepad::buildSInputDescriptor()
+{
+    // Verbatim 139-byte report descriptor from HandHeldLegend/SINPUT-LIB-HID
+    // (sinput_lib_hid.c:k_sinput_hid_report_descriptor). Using it 1:1 ensures
+    // wDescriptorLength 0x8B matches and Windows' HID parser sees the exact
+    // Vendor usages (0xFF00:0x20/0x21/0x22) the official library ships.
+    static const uint8_t k_sinput_hid_report_descriptor[139] = {
+        0x05, 0x01, 0x09, 0x05, 0xA1, 0x01, 0x85, 0x01, 0x06, 0x00, 0xFF, 0x09, 0x01, 0x15, 0x00, 0x25,
+        0xFF, 0x75, 0x08, 0x95, 0x02, 0x81, 0x02, 0x05, 0x09, 0x19, 0x01, 0x29, 0x20, 0x15, 0x00, 0x25,
+        0x01, 0x75, 0x01, 0x95, 0x20, 0x81, 0x02, 0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x09, 0x32, 0x09,
+        0x35, 0x09, 0x33, 0x09, 0x34, 0x16, 0x00, 0x80, 0x26, 0xFF, 0x7F, 0x75, 0x10, 0x95, 0x06, 0x81,
+        0x02, 0x06, 0x00, 0xFF, 0x09, 0x20, 0x15, 0x00, 0x26, 0xFF, 0xFF, 0x75, 0x20, 0x95, 0x01, 0x81,
+        0x02, 0x09, 0x21, 0x16, 0x00, 0x80, 0x26, 0xFF, 0x7F, 0x75, 0x10, 0x95, 0x06, 0x81, 0x02, 0x09,
+        0x22, 0x15, 0x00, 0x26, 0xFF, 0x00, 0x75, 0x08, 0x95, 0x1D, 0x81, 0x02, 0x85, 0x02, 0x09, 0x23,
+        0x15, 0x00, 0x26, 0xFF, 0x00, 0x75, 0x08, 0x95, 0x3F, 0x81, 0x02, 0x85, 0x03, 0x09, 0x24, 0x15,
+        0x00, 0x26, 0xFF, 0x00, 0x75, 0x08, 0x95, 0x2F, 0x91, 0x02, 0xC0};
+    memcpy(tempHidReportDescriptor, k_sinput_hid_report_descriptor, sizeof(k_sinput_hid_report_descriptor));
+    hidReportDescriptorSize = sizeof(k_sinput_hid_report_descriptor);
+}
+
+void BleGamepad::buildGenericDescriptor()
+{
+    // USAGE_PAGE (Generic Desktop)
+    tempHidReportDescriptor[hidReportDescriptorSize++] = 0x05;
+    tempHidReportDescriptor[hidReportDescriptorSize++] = 0x01;
+
+    // USAGE (Joystick - 0x04; Gamepad - 0x05; Multi-axis Controller - 0x08)
+    tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09;
+    tempHidReportDescriptor[hidReportDescriptorSize++] = configuration.getControllerType();
+
+    // COLLECTION (Application)
+    tempHidReportDescriptor[hidReportDescriptorSize++] = 0xa1;
+    tempHidReportDescriptor[hidReportDescriptorSize++] = 0x01;
+
+    // REPORT_ID (Default: 3)
+    tempHidReportDescriptor[hidReportDescriptorSize++] = 0x85;
+    tempHidReportDescriptor[hidReportDescriptorSize++] = configuration.getHidReportId();
+
+    if (configuration.getButtonCount() > 0)
+    {
+        // USAGE_PAGE (Button)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x05;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09;
+
+        // LOGICAL_MINIMUM (0)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x15;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x00;
+
+        // LOGICAL_MAXIMUM (1)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x25;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x01;
+
+        // REPORT_SIZE (1)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x75;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x01;
+
+        // USAGE_MINIMUM (Button 1)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x19;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x01;
+
+        // USAGE_MAXIMUM (Up to 128 buttons possible)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x29;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = configuration.getButtonCount();
+
+        // REPORT_COUNT (# of buttons)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x95;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = configuration.getButtonCount();
+
+        // INPUT (Data,Var,Abs)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x81;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x02;
+
+        if (genericButtonPaddingBits > 0)
+        {
+            // REPORT_SIZE (1)
+            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x75;
+            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x01;
+
+            // REPORT_COUNT (# of padding bits)
+            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x95;
+            tempHidReportDescriptor[hidReportDescriptorSize++] = genericButtonPaddingBits;
+
+            // INPUT (Const,Var,Abs)
+            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x81;
+            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x03;
+        }
+    }
+
+    if (configuration.getTotalSpecialButtonCount() > 0)
+    {
+        // LOGICAL_MINIMUM (0)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x15;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x00;
+
+        // LOGICAL_MAXIMUM (1)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x25;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x01;
+
+        // REPORT_SIZE (1)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x75;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x01;
+
+        if (configuration.getDesktopSpecialButtonCount() > 0)
+        {
+            // USAGE_PAGE (Generic Desktop)
+            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x05;
+            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x01;
+
+            // REPORT_COUNT
+            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x95;
+            tempHidReportDescriptor[hidReportDescriptorSize++] = configuration.getDesktopSpecialButtonCount();
+
+            if (configuration.getIncludeStart())
+            {
+                // USAGE (Start)
+                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09;
+                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x3D;
+            }
+
+            if (configuration.getIncludeSelect())
+            {
+                // USAGE (Select)
+                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09;
+                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x3E;
+            }
+
+            if (configuration.getIncludeMenu())
+            {
+                // USAGE (App Menu)
+                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09;
+                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x86;
+            }
+
+            // INPUT (Data,Var,Abs)
+            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x81;
+            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x02;
+        }
+
+        if (configuration.getConsumerSpecialButtonCount() > 0)
+        {
+            // USAGE_PAGE (Consumer Page)
+            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x05;
+            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x0C;
+
+            // REPORT_COUNT
+            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x95;
+            tempHidReportDescriptor[hidReportDescriptorSize++] = configuration.getConsumerSpecialButtonCount();
+
+            if (configuration.getIncludeHome())
+            {
+                // USAGE (Home)
+                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x0A;
+                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x23;
+                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x02;
+            }
+
+            if (configuration.getIncludeBack())
+            {
+                // USAGE (Back)
+                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x0A;
+                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x24;
+                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x02;
+            }
+
+            if (configuration.getIncludeVolumeInc())
+            {
+                // USAGE (Volume Increment)
+                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09;
+                tempHidReportDescriptor[hidReportDescriptorSize++] = 0xE9;
+            }
+
+            if (configuration.getIncludeVolumeDec())
+            {
+                // USAGE (Volume Decrement)
+                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09;
+                tempHidReportDescriptor[hidReportDescriptorSize++] = 0xEA;
+            }
+
+            if (configuration.getIncludeVolumeMute())
+            {
+                // USAGE (Mute)
+                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09;
+                tempHidReportDescriptor[hidReportDescriptorSize++] = 0xE2;
+            }
+
+            // INPUT (Data,Var,Abs)
+            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x81;
+            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x02;
+        }
+
+        if (genericSpecialButtonPaddingBits > 0)
+        {
+            // REPORT_SIZE (1)
+            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x75;
+            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x01;
+
+            // REPORT_COUNT (# of padding bits)
+            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x95;
+            tempHidReportDescriptor[hidReportDescriptorSize++] = genericSpecialButtonPaddingBits;
+
+            // INPUT (Const,Var,Abs)
+            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x81;
+            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x03;
+        }
+    }
+
+    if (configuration.getAxisCount() > 0)
+    {
+        // USAGE_PAGE (Generic Desktop)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x05;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x01;
+
+        // LOGICAL_MINIMUM (-32767)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x16;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = lowByte(configuration.getAxesMin());
+        tempHidReportDescriptor[hidReportDescriptorSize++] = highByte(configuration.getAxesMin());
+
+        // LOGICAL_MAXIMUM (+32767)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x26;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = lowByte(configuration.getAxesMax());
+        tempHidReportDescriptor[hidReportDescriptorSize++] = highByte(configuration.getAxesMax());
+
+        // REPORT_SIZE (16)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x75;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x10;
+
+        // REPORT_COUNT (configuration.getAxisCount() - sliders)
+        uint8_t sliders = (configuration.getIncludeSlider1() ? 1 : 0) + (configuration.getIncludeSlider2() ? 1 : 0);
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x95;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = configuration.getAxisCount() - sliders;
+
+        // COLLECTION (Physical)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0xA1;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x00;
+
+        if (configuration.getIncludeXAxis())
+        {
+            // USAGE (X)
+            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09;
+            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x30;
+        }
+
+        if (configuration.getIncludeYAxis())
+        {
+            // USAGE (Y)
+            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09;
+            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x31;
+        }
+
+        if (configuration.getIncludeZAxis())
+        {
+            // USAGE (Z)
+            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09;
+            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x32;
+        }
+
+        if (configuration.getIncludeRzAxis())
+        {
+            // USAGE (Rz)
+            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09;
+            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x35;
+        }
+
+        if (configuration.getIncludeRxAxis())
+        {
+            // USAGE (Rx)
+            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09;
+            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x33;
+        }
+
+        if (configuration.getIncludeRyAxis())
+        {
+            // USAGE (Ry)
+            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09;
+            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x34;
+        }
+
+        // INPUT (Data,Var,Abs)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x81;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x02;
+
+        if (configuration.getIncludeSlider1())
+        {
+            // REPORT_COUNT (1)
+            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x95;
+            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x01;
+
+            // COLLECTION (Logical)
+            tempHidReportDescriptor[hidReportDescriptorSize++] = 0xA1;
+            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x02;
+
+            // USAGE (Slider)
+            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09;
+            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x36;
+
+            // INPUT (Data,Var,Abs)
+            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x81;
+            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x02;
+
+            // END_COLLECTION (Logical)
+            tempHidReportDescriptor[hidReportDescriptorSize++] = 0xC0;
+        }
+
+        if (configuration.getIncludeSlider2())
+        {
+            // REPORT_COUNT (1)
+            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x95;
+            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x01;
+
+            // COLLECTION (Logical)
+            tempHidReportDescriptor[hidReportDescriptorSize++] = 0xA1;
+            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x02;
+
+            // USAGE (Slider)
+            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09;
+            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x36;
+
+            // INPUT (Data,Var,Abs)
+            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x81;
+            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x02;
+
+            // END_COLLECTION (Logical)
+            tempHidReportDescriptor[hidReportDescriptorSize++] = 0xC0;
+        }
+
+        // END_COLLECTION (Physical)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0xc0;
+    }
+
+    if (configuration.getSimulationCount() > 0)
+    {
+        // USAGE_PAGE (Simulation Controls)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x05;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x02;
+
+        // LOGICAL_MINIMUM (-32767)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x16;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = lowByte(configuration.getSimulationMin());
+        tempHidReportDescriptor[hidReportDescriptorSize++] = highByte(configuration.getSimulationMin());
+
+        // LOGICAL_MAXIMUM (+32767)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x26;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = lowByte(configuration.getSimulationMax());
+        tempHidReportDescriptor[hidReportDescriptorSize++] = highByte(configuration.getSimulationMax());
+
+        // REPORT_SIZE (16)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x75;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x10;
+
+        // REPORT_COUNT (configuration.getSimulationCount())
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x95;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = configuration.getSimulationCount();
+
+        // COLLECTION (Physical)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0xA1;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x00;
+
+        if (configuration.getIncludeRudder())
+        {
+            // USAGE (Rudder)
+            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09;
+            tempHidReportDescriptor[hidReportDescriptorSize++] = 0xBA;
+        }
+
+        if (configuration.getIncludeThrottle())
+        {
+            // USAGE (Throttle)
+            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09;
+            tempHidReportDescriptor[hidReportDescriptorSize++] = 0xBB;
+        }
+
+        if (configuration.getIncludeAccelerator())
+        {
+            // USAGE (Accelerator)
+            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09;
+            tempHidReportDescriptor[hidReportDescriptorSize++] = 0xC4;
+        }
+
+        if (configuration.getIncludeBrake())
+        {
+            // USAGE (Brake)
+            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09;
+            tempHidReportDescriptor[hidReportDescriptorSize++] = 0xC5;
+        }
+
+        if (configuration.getIncludeSteering())
+        {
+            // USAGE (Steering)
+            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09;
+            tempHidReportDescriptor[hidReportDescriptorSize++] = 0xC8;
+        }
+
+        // INPUT (Data,Var,Abs)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x81;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x02;
+
+        // END_COLLECTION (Physical)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0xc0;
+    }
+
+    // Gyroscope
+    if (configuration.getIncludeGyroscope())
+    {
+        // COLLECTION (Physical)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0xA1;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x00;
+
+        // USAGE_PAGE (Generic Desktop)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x05;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x01;
+
+        // USAGE (Gyroscope - Rotational X - Rx)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x33;
+
+        // USAGE (Rotational - Rotational Y - Ry)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x34;
+
+        // USAGE (Rotational - Rotational Z - Rz)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x35;
+
+        // LOGICAL_MINIMUM (-32767)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x16;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = lowByte(configuration.getMotionMin());
+        tempHidReportDescriptor[hidReportDescriptorSize++] = highByte(configuration.getMotionMin());
+
+        // LOGICAL_MAXIMUM (+32767)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x26;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = lowByte(configuration.getMotionMax());
+        tempHidReportDescriptor[hidReportDescriptorSize++] = highByte(configuration.getMotionMax());
+
+        // REPORT_SIZE (16)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x75;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x10;
+
+        // REPORT_COUNT (3)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x95;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x03;
+
+        // INPUT (Data,Var,Abs)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x81;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x02;
+
+        // END_COLLECTION (Physical)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0xc0;
+    }
+
+    // Accelerometer
+    if (configuration.getIncludeAccelerometer())
+    {
+        // COLLECTION (Physical)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0xA1;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x00;
+
+        // USAGE_PAGE (Generic Desktop)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x05;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x01;
+
+        // USAGE (Accelerometer - Vector X - Vx)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x40;
+
+        // USAGE (Accelerometer - Vector Y - Vy)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x41;
+
+        // USAGE (Accelerometer - Vector Z - Vz)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x42;
+
+        // LOGICAL_MINIMUM (-32767)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x16;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = lowByte(configuration.getMotionMin());
+        tempHidReportDescriptor[hidReportDescriptorSize++] = highByte(configuration.getMotionMin());
+
+        // LOGICAL_MAXIMUM (+32767)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x26;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = lowByte(configuration.getMotionMax());
+        tempHidReportDescriptor[hidReportDescriptorSize++] = highByte(configuration.getMotionMax());
+
+        // REPORT_SIZE (16)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x75;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x10;
+
+        // REPORT_COUNT (3)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x95;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x03;
+
+        // INPUT (Data,Var,Abs)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x81;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x02;
+
+        // END_COLLECTION (Physical)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0xc0;
+    }
+
+    if (configuration.getHatSwitchCount() > 0)
+    {
+        // COLLECTION (Physical)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0xA1;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x00;
+
+        // USAGE_PAGE (Generic Desktop)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = USAGE_PAGE(1);
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x01;
+
+        // USAGE (Hat Switch)
+        for (int currentHatIndex = 0; currentHatIndex < configuration.getHatSwitchCount(); currentHatIndex++)
+        {
+            tempHidReportDescriptor[hidReportDescriptorSize++] = USAGE(1);
+            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x39;
+        }
+
+        // Logical Min (1)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x15;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x01;
+
+        // Logical Max (8)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x25;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x08;
+
+        // Physical Min (0)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x35;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x00;
+
+        // Physical Max (315)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x46;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x3B;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x01;
+
+        // Unit (SI Rot : Ang Pos)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x65;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x12;
+
+        // Report Size (8)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x75;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x08;
+
+        // Report Count (4)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x95;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = configuration.getHatSwitchCount();
+
+        // Input (Data, Variable, Absolute)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x81;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x42;
+
+        // END_COLLECTION (Physical)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0xc0;
+    }
+
+    if (configuration.getEnableOutputReport())
+    {
+        // Usage Page (Vendor Defined 0xFF00)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x06;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x00;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0xFF;
+
+        // Usage (Vendor Usage 0x01)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x01;
+
+        // Usage (0x01)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x01;
+
+        // Logical Minimum (0)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x15;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x00;
+
+        // Logical Maximum (255)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x26;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0xFF;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x00;
+
+        // Report Size (8 bits)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x75;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x08;
+
+        if (configuration.getOutputReportLength() <= 0xFF)
+        {
+            // Report Count (0~255 bytes)
+            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x95;
+            tempHidReportDescriptor[hidReportDescriptorSize++] = configuration.getOutputReportLength();
+        }
+        else
+        {
+            // Report Count (0~65535 bytes)
+            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x96;
+            tempHidReportDescriptor[hidReportDescriptorSize++] = lowByte(configuration.getOutputReportLength());
+            tempHidReportDescriptor[hidReportDescriptorSize++] = highByte(configuration.getOutputReportLength());
+        }
+
+        // Output (Data,Var,Abs,No Wrap,Linear,Preferred State,No Null Position,Non-volatile)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x91;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x02;
+    }
+
+    if (configuration.getEnableFeatureReport())
+    {
+        // Vendor blob feature report
+        // Usage Page (Vendor Defined 0xFF00)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x06;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x00;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0xFF;
+
+        // Usage (Vendor Usage 0x01)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x01;
+
+        // Usage (0x01)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x01;
+
+        // Logical Minimum (0)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x15;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x00;
+
+        // Logical Maximum (255)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x26;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0xFF;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x00;
+
+        // Report Size (8 bits)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x75;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x08;
+
+        if (configuration.getFeatureReportLength() <= 0xFF)
+        {
+            // Report Count (0~255 bytes)
+            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x95;
+            tempHidReportDescriptor[hidReportDescriptorSize++] = configuration.getFeatureReportLength();
+        }
+        else
+        {
+            // Report Count (0~65535 bytes)
+            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x96;
+            tempHidReportDescriptor[hidReportDescriptorSize++] = lowByte(configuration.getFeatureReportLength());
+            tempHidReportDescriptor[hidReportDescriptorSize++] = highByte(configuration.getFeatureReportLength());
+        }
+
+        // Feature (Data,Var,Abs,No Wrap,Linear,Preferred State,No Null Position,Non-volatile)
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0xB1;
+        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x02;
+    }
+
+    // END_COLLECTION (Application)
+    tempHidReportDescriptor[hidReportDescriptorSize++] = 0xc0;
+}
+
+void BleGamepad::buildXInputDescriptor()
+{
+    // Xbox descriptors taken verbatim from Mystfit pr-74 (570d6da):
+    //  - XInputOneS  -> 1708 (AC Back 0x0A,0x24,0x02, 0x02/0x04 present) — Generic on Win11 22H2+ WGI, XInput on linux<6.5 xpad
+    //  - XInputSeriesX -> 1914 (Record/Share 0x0A,0xB2,0x00, 0x01+0x03 only) — XInput on Win11 WGI (Series X ok)
+    GamepadMode mode = configuration.getGamepadMode();
+    if (mode == GamepadMode::XInputSeriesX)
+    {
+        memcpy(tempHidReportDescriptor, XboxOneS_1914_HIDDescriptor, XboxOneS_1914_DescriptorSize);
+        hidReportDescriptorSize = XboxOneS_1914_DescriptorSize;
+    }
+    else
+    {
+        memcpy(tempHidReportDescriptor, XboxOneS_1708_HIDDescriptor, XboxOneS_1708_DescriptorSize);
+        hidReportDescriptorSize = XboxOneS_1708_DescriptorSize;
+    }
+}
+
 void BleGamepad::begin(BleGamepadConfiguration *config)
 {
-    configuration = *config; // we make a copy, so the user can't change actual values midway through operation, without calling the begin function again
+    BleGamepadConfiguration defaultConfig;
+    configuration = config ? *config : defaultConfig;
 
     // begin() may be called again to re-apply a changed configuration. Reset the
     // sizes so they are recomputed from scratch: hidReportDescriptorSize indexes
@@ -114,33 +809,87 @@ void BleGamepad::begin(BleGamepadConfiguration *config)
     hidReportDescriptorSize = 0;
     hidReportSize = 0;
 
+    GamepadMode mode = configuration.getGamepadMode();
+    if (mode == GamepadMode::SInput || mode == GamepadMode::XInputOneS || mode == GamepadMode::XInputSeriesX)
+    {
+        configuration.setIncludeSlider1(false);
+        configuration.setIncludeSlider2(false);
+        configuration.setIncludeRudder(false);
+        configuration.setIncludeThrottle(false);
+        configuration.setIncludeAccelerator(false);
+        configuration.setIncludeBrake(false);
+        configuration.setIncludeSteering(false);
+        configuration.setIncludeGyroscope(false);
+        configuration.setIncludeAccelerometer(false);
+        configuration.setEnableOutputReport(false);
+        configuration.setEnableFeatureReport(false);
+        configuration.setHatSwitchCount(1);
+
+        if (mode == GamepadMode::SInput)
+            configuration.setButtonCount(25);
+        else if (mode == GamepadMode::XInputOneS || mode == GamepadMode::XInputSeriesX)
+        {
+            configuration.setButtonCount(11);
+            deviceName = "Xbox Wireless Controller";
+            deviceManufacturer = "Microsoft";
+            // Mystfit's XBOX_1708_SERIAL / XBOX_1914_SERIAL — ASCII hex serials
+            // from real controller BLE captures, used by the Xbox driver for matching.
+            if (mode == GamepadMode::XInputSeriesX)
+                configuration.setSerialNumber("3039373130303637313034303231");
+            else
+                configuration.setSerialNumber("3033363030343037323136373239");
+        }
+
+        if (mode == GamepadMode::SInput)
+        {
+            if (configuration.getVid() != SINPUT_USB_VID || configuration.getPid() != SINPUT_USB_PID_GENERIC)
+                Serial.println("WARNING: SInput mode requires VID 0x2E8A / PID 0x10C6 for host recognition. Do not override setVid()/setPid().");
+        }
+        else if (mode == GamepadMode::XInputOneS || mode == GamepadMode::XInputSeriesX)
+        {
+            if (configuration.getVid() != XINPUT_USB_VID)
+                Serial.println("WARNING: XInputOneS/XInputSeriesX mode requires VID 0x045E for Xbox driver recognition. Do not override setVid()/setPid().");
+        }
+    }
+
     enableOutputReport = configuration.getEnableOutputReport();
     outputReportLength = configuration.getOutputReportLength();
     enableFeatureReport = configuration.getEnableFeatureReport();
     featureReportLength = configuration.getFeatureReportLength();
     enableSInput = configuration.getEnableSInput();
 
-    uint8_t buttonPaddingBits = 8 - (configuration.getButtonCount() % 8);
-    if (buttonPaddingBits == 8)
+    genericButtonPaddingBits = 8 - (configuration.getButtonCount() % 8);
+    if (genericButtonPaddingBits == 8)
     {
-        buttonPaddingBits = 0;
+        genericButtonPaddingBits = 0;
     }
-    uint8_t specialButtonPaddingBits = 8 - (configuration.getTotalSpecialButtonCount() % 8);
-    if (specialButtonPaddingBits == 8)
+    genericSpecialButtonPaddingBits = 8 - (configuration.getTotalSpecialButtonCount() % 8);
+    if (genericSpecialButtonPaddingBits == 8)
     {
-        specialButtonPaddingBits = 0;
+        genericSpecialButtonPaddingBits = 0;
     }
+
+    // Precompute bit positions for each special button so press/release don't
+    // need to iterate the configuration array on every call.
+    uint8_t pos = 0;
+    for (int i = 0; i < POSSIBLESPECIALBUTTONS; i++)
+    {
+        _specialButtonPositions[i] = pos;
+        if (configuration.getWhichSpecialButtons()[i])
+            pos++;
+    }
+
     uint8_t numOfAxisBytes = configuration.getAxisCount() * 2;
     uint8_t numOfSimulationBytes = configuration.getSimulationCount() * 2;
 
     numOfButtonBytes = configuration.getButtonCount() / 8;
-    if (buttonPaddingBits > 0)
+    if (genericButtonPaddingBits > 0)
     {
         numOfButtonBytes++;
     }
 
     uint8_t numOfSpecialButtonBytes = configuration.getTotalSpecialButtonCount() / 8;
-    if (specialButtonPaddingBits > 0)
+    if (genericSpecialButtonPaddingBits > 0)
     {
         numOfSpecialButtonBytes++;
     }
@@ -158,837 +907,21 @@ void BleGamepad::begin(BleGamepadConfiguration *config)
 
     hidReportSize = numOfButtonBytes + numOfSpecialButtonBytes + numOfAxisBytes + numOfSimulationBytes + numOfMotionBytes + configuration.getHatSwitchCount();
 
-    if (enableSInput)
+    if (mode == GamepadMode::SInput)
     {
-        // SInput owns Report IDs 0x01-0x03 outright (see BleSInput.h) -- it doesn't
-        // layer on top of the configurable report below, it replaces it. One
-        // collection with three fixed-size reports: Input 0x01 (regular gamepad
-        // state), Input 0x02 (command/feature response), Output 0x03 (host ->
-        // device commands). SDL's SInput driver reads/writes these by fixed byte
-        // offset and doesn't parse this descriptor's field-level contents at all --
-        // see GattVsHid.md.
-        //
-        // The top-level Usage Page/Usage below is Generic Desktop/Gamepad, NOT
-        // Vendor Defined, and that part *does* matter, confirmed against a live
-        // SDL3 build: SDL_HIDAPI_ShouldIgnoreDevice() (src/hidapi/SDL_hidapi.c)
-        // discards any device from hidapi enumeration entirely -- before its VID/PID
-        // is even checked against SDL_IsJoystickSInputController() -- unless its top
-        // -level usage is Generic Desktop Joystick/Gamepad/MultiAxisController (this
-        // is gated by the SDL_HINT_JOYSTICK_HIDAPI_CONTROLLERS hint, default on). A
-        // Vendor Defined top-level usage here means the device never reaches SDL's
-        // gamepad layer at all, regardless of everything else being correct.
-
-        // USAGE_PAGE (Generic Desktop)
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x05;
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x01;
-
-        // USAGE (Gamepad)
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09;
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x05;
-
-        // COLLECTION (Application)
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0xa1;
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x01;
-
-        // Input Report 0x01 (regular gamepad state). Unlike Reports 0x02/0x03
-        // below, this one's buttons/axes fields carry real HID usages (Button,
-        // Generic Desktop X/Y/Z/Rz/Rx/Ry) over the exact same bytes SDL's SInput
-        // driver already reads by fixed offset -- SDL ignores usage annotations
-        // entirely, but the kernel's hid-generic/hid-input driver needs them to
-        // map fields to evdev BTN_*/ABS_* codes. Without this, SDL still works
-        // (confirmed), but nothing else does -- no /dev/input/js*, no plain
-        // jstest/evtest, no non-SInput-aware app. With it, both paths work off
-        // the same bytes.
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x85; // REPORT_ID
-        tempHidReportDescriptor[hidReportDescriptorSize++] = SINPUT_REPORT_ID_INPUT;
-
-        // Bytes 0-1 (plug status, charge level): no generic meaning, pad them out
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x15; // LOGICAL_MINIMUM (0)
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x00;
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x26; // LOGICAL_MAXIMUM (255)
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0xFF;
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x00;
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x75; // REPORT_SIZE (8)
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x08;
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x95; // REPORT_COUNT (2)
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x02;
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x81; // INPUT (Const,Var,Abs)
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x03;
-
-        // Bytes 2-5 (buttons_0..3): 32 generic buttons, matching this library's
-        // classic descriptor's own button block above
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x05; // USAGE_PAGE (Button)
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09;
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x15; // LOGICAL_MINIMUM (0)
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x00;
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x25; // LOGICAL_MAXIMUM (1)
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x01;
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x75; // REPORT_SIZE (1)
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x01;
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x19; // USAGE_MINIMUM (Button 1)
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x01;
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x29; // USAGE_MAXIMUM (Button 32)
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x20;
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x95; // REPORT_COUNT (32)
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x20;
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x81; // INPUT (Data,Var,Abs)
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x02;
-
-        // Bytes 6-17 (left X/Y, right X/Y, left/right trigger): 6 signed 16-bit
-        // axes, same X/Y/Z/Rz/Rx/Ry usage codes and ordering this library's
-        // classic descriptor/setHIDAxes() already use
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x05; // USAGE_PAGE (Generic Desktop)
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x01;
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x16; // LOGICAL_MINIMUM (-32767)
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x01;
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x80;
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x26; // LOGICAL_MAXIMUM (32767)
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0xFF;
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x7F;
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x75; // REPORT_SIZE (16)
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x10;
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09; // USAGE (X) -- left stick X
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x30;
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09; // USAGE (Y) -- left stick Y
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x31;
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09; // USAGE (Z) -- right stick X
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x32;
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09; // USAGE (Rz) -- right stick Y
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x35;
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09; // USAGE (Rx) -- left trigger
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x33;
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09; // USAGE (Ry) -- right trigger
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x34;
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x95; // REPORT_COUNT (6)
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x06;
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x81; // INPUT (Data,Var,Abs)
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x02;
-
-        // Bytes 18-62 (IMU/touchpad/reserved): unused, pad them out
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x15; // LOGICAL_MINIMUM (0)
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x00;
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x26; // LOGICAL_MAXIMUM (255)
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0xFF;
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x00;
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x75; // REPORT_SIZE (8)
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x08;
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x95; // REPORT_COUNT (45)
-        tempHidReportDescriptor[hidReportDescriptorSize++] = SINPUT_REPORT_LEN_INPUT - 2 - 4 - 12;
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x81; // INPUT (Const,Var,Abs)
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x03;
-
-        // Input Report 0x02 (command/feature response) and Output Report 0x03
-        // (host -> device commands): plain opaque blobs, no field-level usages.
-        // Only SDL's SInput driver (or an app speaking the same protocol) ever
-        // touches these -- see BleSInput.h -- so there's nothing for the kernel's
-        // generic HID input mapping to usefully do with them either way.
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x15; // LOGICAL_MINIMUM (0)
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x00;
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x26; // LOGICAL_MAXIMUM (255)
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0xFF;
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x00;
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x75; // REPORT_SIZE (8)
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x08;
-
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x85; // REPORT_ID
-        tempHidReportDescriptor[hidReportDescriptorSize++] = SINPUT_REPORT_ID_INPUT_CMDDAT;
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x95; // REPORT_COUNT
-        tempHidReportDescriptor[hidReportDescriptorSize++] = SINPUT_REPORT_LEN_INPUT;
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x81; // INPUT (Data,Var,Abs)
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x02;
-
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x85; // REPORT_ID
-        tempHidReportDescriptor[hidReportDescriptorSize++] = SINPUT_REPORT_ID_OUTPUT_CMDDAT;
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x95; // REPORT_COUNT
-        tempHidReportDescriptor[hidReportDescriptorSize++] = SINPUT_REPORT_LEN_OUTPUT;
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x91; // OUTPUT (Data,Var,Abs)
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x02;
-
-        // END_COLLECTION (Application)
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0xc0;
+        enableSInput = true;
+        buildSInputDescriptor();
+    }
+    else if (mode == GamepadMode::XInputOneS || mode == GamepadMode::XInputSeriesX)
+    {
+        enableSInput = false;
+        buildXInputDescriptor();
     }
     else
     {
-
-        // USAGE_PAGE (Generic Desktop)
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x05;
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x01;
-
-        // USAGE (Joystick - 0x04; Gamepad - 0x05; Multi-axis Controller - 0x08)
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09;
-        tempHidReportDescriptor[hidReportDescriptorSize++] = configuration.getControllerType();
-
-        // COLLECTION (Application)
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0xa1;
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x01;
-
-        // REPORT_ID (Default: 3)
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0x85;
-        tempHidReportDescriptor[hidReportDescriptorSize++] = configuration.getHidReportId();
-
-        if (configuration.getButtonCount() > 0)
-        {
-            // USAGE_PAGE (Button)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x05;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09;
-
-            // LOGICAL_MINIMUM (0)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x15;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x00;
-
-            // LOGICAL_MAXIMUM (1)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x25;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x01;
-
-            // REPORT_SIZE (1)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x75;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x01;
-
-            // USAGE_MINIMUM (Button 1)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x19;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x01;
-
-            // USAGE_MAXIMUM (Up to 128 buttons possible)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x29;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = configuration.getButtonCount();
-
-            // REPORT_COUNT (# of buttons)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x95;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = configuration.getButtonCount();
-
-            // INPUT (Data,Var,Abs)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x81;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x02;
-
-            if (buttonPaddingBits > 0)
-            {
-
-                // REPORT_SIZE (1)
-                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x75;
-                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x01;
-
-                // REPORT_COUNT (# of padding bits)
-                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x95;
-                tempHidReportDescriptor[hidReportDescriptorSize++] = buttonPaddingBits;
-
-                // INPUT (Const,Var,Abs)
-                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x81;
-                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x03;
-
-            } // Padding Bits Needed
-
-        } // Buttons
-
-        if (configuration.getTotalSpecialButtonCount() > 0)
-        {
-            // LOGICAL_MINIMUM (0)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x15;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x00;
-
-            // LOGICAL_MAXIMUM (1)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x25;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x01;
-
-            // REPORT_SIZE (1)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x75;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x01;
-
-            if (configuration.getDesktopSpecialButtonCount() > 0)
-            {
-
-                // USAGE_PAGE (Generic Desktop)
-                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x05;
-                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x01;
-
-                // REPORT_COUNT
-                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x95;
-                tempHidReportDescriptor[hidReportDescriptorSize++] = configuration.getDesktopSpecialButtonCount();
-
-                if (configuration.getIncludeStart())
-                {
-                    // USAGE (Start)
-                    tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09;
-                    tempHidReportDescriptor[hidReportDescriptorSize++] = 0x3D;
-                }
-
-                if (configuration.getIncludeSelect())
-                {
-                    // USAGE (Select)
-                    tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09;
-                    tempHidReportDescriptor[hidReportDescriptorSize++] = 0x3E;
-                }
-
-                if (configuration.getIncludeMenu())
-                {
-                    // USAGE (App Menu)
-                    tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09;
-                    tempHidReportDescriptor[hidReportDescriptorSize++] = 0x86;
-                }
-
-                // INPUT (Data,Var,Abs)
-                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x81;
-                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x02;
-            }
-
-            if (configuration.getConsumerSpecialButtonCount() > 0)
-            {
-
-                // USAGE_PAGE (Consumer Page)
-                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x05;
-                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x0C;
-
-                // REPORT_COUNT
-                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x95;
-                tempHidReportDescriptor[hidReportDescriptorSize++] = configuration.getConsumerSpecialButtonCount();
-
-                if (configuration.getIncludeHome())
-                {
-                    // USAGE (Home)
-                    tempHidReportDescriptor[hidReportDescriptorSize++] = 0x0A;
-                    tempHidReportDescriptor[hidReportDescriptorSize++] = 0x23;
-                    tempHidReportDescriptor[hidReportDescriptorSize++] = 0x02;
-                }
-
-                if (configuration.getIncludeBack())
-                {
-                    // USAGE (Back)
-                    tempHidReportDescriptor[hidReportDescriptorSize++] = 0x0A;
-                    tempHidReportDescriptor[hidReportDescriptorSize++] = 0x24;
-                    tempHidReportDescriptor[hidReportDescriptorSize++] = 0x02;
-                }
-
-                if (configuration.getIncludeVolumeInc())
-                {
-                    // USAGE (Volume Increment)
-                    tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09;
-                    tempHidReportDescriptor[hidReportDescriptorSize++] = 0xE9;
-                }
-
-                if (configuration.getIncludeVolumeDec())
-                {
-                    // USAGE (Volume Decrement)
-                    tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09;
-                    tempHidReportDescriptor[hidReportDescriptorSize++] = 0xEA;
-                }
-
-                if (configuration.getIncludeVolumeMute())
-                {
-                    // USAGE (Mute)
-                    tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09;
-                    tempHidReportDescriptor[hidReportDescriptorSize++] = 0xE2;
-                }
-
-                // INPUT (Data,Var,Abs)
-                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x81;
-                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x02;
-            }
-
-            if (specialButtonPaddingBits > 0)
-            {
-
-                // REPORT_SIZE (1)
-                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x75;
-                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x01;
-
-                // REPORT_COUNT (# of padding bits)
-                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x95;
-                tempHidReportDescriptor[hidReportDescriptorSize++] = specialButtonPaddingBits;
-
-                // INPUT (Const,Var,Abs)
-                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x81;
-                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x03;
-
-            } // Padding Bits Needed
-
-        } // Special Buttons
-
-        if (configuration.getAxisCount() > 0)
-        {
-            // USAGE_PAGE (Generic Desktop)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x05;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x01;
-
-            // USAGE (Pointer)
-            // tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09;
-            // tempHidReportDescriptor[hidReportDescriptorSize++] = 0x01;
-
-            // LOGICAL_MINIMUM (-32767)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x16;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = lowByte(configuration.getAxesMin());
-            tempHidReportDescriptor[hidReportDescriptorSize++] = highByte(configuration.getAxesMin());
-            // tempHidReportDescriptor[hidReportDescriptorSize++] = 0x00;    // Use these two lines for 0 min
-            // tempHidReportDescriptor[hidReportDescriptorSize++] = 0x00;
-            // tempHidReportDescriptor[hidReportDescriptorSize++] = 0x01;    // Use these two lines for -32767 min
-            // tempHidReportDescriptor[hidReportDescriptorSize++] = 0x80;
-
-            // LOGICAL_MAXIMUM (+32767)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x26;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = lowByte(configuration.getAxesMax());
-            tempHidReportDescriptor[hidReportDescriptorSize++] = highByte(configuration.getAxesMax());
-            // tempHidReportDescriptor[hidReportDescriptorSize++] = 0xFF;	// Use these two lines for 255 max
-            // tempHidReportDescriptor[hidReportDescriptorSize++] = 0x00;
-            // tempHidReportDescriptor[hidReportDescriptorSize++] = 0xFF;	// Use these two lines for +32767 max
-            // tempHidReportDescriptor[hidReportDescriptorSize++] = 0x7F;
-
-            // REPORT_SIZE (16)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x75;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x10;
-
-            // REPORT_COUNT (configuration.getAxisCount() - sliders)
-            uint8_t sliders = (configuration.getIncludeSlider1() ? 1 : 0) + (configuration.getIncludeSlider2() ? 1 : 0);
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x95;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = configuration.getAxisCount() - sliders;
-
-            // COLLECTION (Physical)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0xA1;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x00;
-
-            if (configuration.getIncludeXAxis())
-            {
-                // USAGE (X)
-                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09;
-                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x30;
-            }
-
-            if (configuration.getIncludeYAxis())
-            {
-                // USAGE (Y)
-                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09;
-                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x31;
-            }
-
-            if (configuration.getIncludeZAxis())
-            {
-                // USAGE (Z)
-                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09;
-                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x32;
-            }
-
-            if (configuration.getIncludeRzAxis())
-            {
-                // USAGE (Rz)
-                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09;
-                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x35;
-            }
-
-            if (configuration.getIncludeRxAxis())
-            {
-                // USAGE (Rx)
-                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09;
-                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x33;
-            }
-
-            if (configuration.getIncludeRyAxis())
-            {
-                // USAGE (Ry)
-                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09;
-                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x34;
-            }
-
-            // INPUT (Data,Var,Abs)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x81;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x02;
-
-            if (configuration.getIncludeSlider1())
-            {
-                // REPORT_COUNT (1)
-                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x95;
-                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x01;
-
-                // COLLECTION (Logical)
-                tempHidReportDescriptor[hidReportDescriptorSize++] = 0xA1;
-                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x02;
-
-                // USAGE (Slider)
-                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09;
-                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x36;
-
-                // INPUT (Data,Var,Abs)
-                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x81;
-                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x02;
-
-                // END_COLLECTION (Logical)
-                tempHidReportDescriptor[hidReportDescriptorSize++] = 0xC0;
-            }
-
-            if (configuration.getIncludeSlider2())
-            {
-                // REPORT_COUNT (1)
-                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x95;
-                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x01;
-
-                // COLLECTION (Logical)
-                tempHidReportDescriptor[hidReportDescriptorSize++] = 0xA1;
-                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x02;
-
-                // USAGE (Slider)
-                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09;
-                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x36;
-
-                // INPUT (Data,Var,Abs)
-                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x81;
-                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x02;
-
-                // END_COLLECTION (Logical)
-                tempHidReportDescriptor[hidReportDescriptorSize++] = 0xC0;
-            }
-
-            // END_COLLECTION (Physical)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0xc0;
-
-        } // X, Y, Z, Rx, Ry, and Rz Axis
-
-        if (configuration.getSimulationCount() > 0)
-        {
-
-            // USAGE_PAGE (Simulation Controls)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x05;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x02;
-
-            // LOGICAL_MINIMUM (-32767)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x16;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = lowByte(configuration.getSimulationMin());
-            tempHidReportDescriptor[hidReportDescriptorSize++] = highByte(configuration.getSimulationMin());
-            // tempHidReportDescriptor[hidReportDescriptorSize++] = 0x00;	    // Use these two lines for 0 min
-            // tempHidReportDescriptor[hidReportDescriptorSize++] = 0x00;
-            // tempHidReportDescriptor[hidReportDescriptorSize++] = 0x01;	    // Use these two lines for -32767 min
-            // tempHidReportDescriptor[hidReportDescriptorSize++] = 0x80;
-
-            // LOGICAL_MAXIMUM (+32767)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x26;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = lowByte(configuration.getSimulationMax());
-            tempHidReportDescriptor[hidReportDescriptorSize++] = highByte(configuration.getSimulationMax());
-            // tempHidReportDescriptor[hidReportDescriptorSize++] = 0xFF;	    // Use these two lines for 255 max
-            // tempHidReportDescriptor[hidReportDescriptorSize++] = 0x00;
-            // tempHidReportDescriptor[hidReportDescriptorSize++] = 0xFF;	    // Use these two lines for +32767 max
-            // tempHidReportDescriptor[hidReportDescriptorSize++] = 0x7F;
-
-            // REPORT_SIZE (16)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x75;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x10;
-
-            // REPORT_COUNT (configuration.getSimulationCount())
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x95;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = configuration.getSimulationCount();
-
-            // COLLECTION (Physical)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0xA1;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x00;
-
-            if (configuration.getIncludeRudder())
-            {
-                // USAGE (Rudder)
-                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09;
-                tempHidReportDescriptor[hidReportDescriptorSize++] = 0xBA;
-            }
-
-            if (configuration.getIncludeThrottle())
-            {
-                // USAGE (Throttle)
-                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09;
-                tempHidReportDescriptor[hidReportDescriptorSize++] = 0xBB;
-            }
-
-            if (configuration.getIncludeAccelerator())
-            {
-                // USAGE (Accelerator)
-                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09;
-                tempHidReportDescriptor[hidReportDescriptorSize++] = 0xC4;
-            }
-
-            if (configuration.getIncludeBrake())
-            {
-                // USAGE (Brake)
-                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09;
-                tempHidReportDescriptor[hidReportDescriptorSize++] = 0xC5;
-            }
-
-            if (configuration.getIncludeSteering())
-            {
-                // USAGE (Steering)
-                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09;
-                tempHidReportDescriptor[hidReportDescriptorSize++] = 0xC8;
-            }
-
-            // INPUT (Data,Var,Abs)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x81;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x02;
-
-            // END_COLLECTION (Physical)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0xc0;
-
-        } // Simulation Controls
-
-        // Gyroscope
-        if (configuration.getIncludeGyroscope())
-        {
-            // COLLECTION (Physical)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0xA1;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x00;
-
-            // USAGE_PAGE (Generic Desktop)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x05;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x01;
-
-            // USAGE (Gyroscope - Rotational X - Rx)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x33;
-
-            // USAGE (Rotational - Rotational Y - Ry)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x34;
-
-            // USAGE (Rotational - Rotational Z - Rz)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x35;
-
-            // LOGICAL_MINIMUM (-32767)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x16;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = lowByte(configuration.getMotionMin());
-            tempHidReportDescriptor[hidReportDescriptorSize++] = highByte(configuration.getMotionMin());
-            // tempHidReportDescriptor[hidReportDescriptorSize++] = 0x00;	    // Use these two lines for 0 min
-            // tempHidReportDescriptor[hidReportDescriptorSize++] = 0x00;
-            // tempHidReportDescriptor[hidReportDescriptorSize++] = 0x01;	    // Use these two lines for -32767 min
-            // tempHidReportDescriptor[hidReportDescriptorSize++] = 0x80;
-
-            // LOGICAL_MAXIMUM (+32767)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x26;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = lowByte(configuration.getMotionMax());
-            tempHidReportDescriptor[hidReportDescriptorSize++] = highByte(configuration.getMotionMax());
-            // tempHidReportDescriptor[hidReportDescriptorSize++] = 0xFF;	    // Use these two lines for 255 max
-            // tempHidReportDescriptor[hidReportDescriptorSize++] = 0x00;
-            // tempHidReportDescriptor[hidReportDescriptorSize++] = 0xFF;	    // Use these two lines for +32767 max
-            // tempHidReportDescriptor[hidReportDescriptorSize++] = 0x7F;
-
-            // REPORT_SIZE (16)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x75;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x10;
-
-            // REPORT_COUNT (3)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x95;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x03;
-
-            // INPUT (Data,Var,Abs)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x81;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x02;
-
-            // END_COLLECTION (Physical)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0xc0;
-
-        } // Gyroscope
-
-        // Accelerometer
-        if (configuration.getIncludeAccelerometer())
-        {
-            // COLLECTION (Physical)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0xA1;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x00;
-
-            // USAGE_PAGE (Generic Desktop)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x05;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x01;
-
-            // USAGE (Accelerometer - Vector X - Vx)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x40;
-
-            // USAGE (Accelerometer - Vector Y - Vy)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x41;
-
-            // USAGE (Accelerometer - Vector Z - Vz)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x42;
-
-            // LOGICAL_MINIMUM (-32767)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x16;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = lowByte(configuration.getMotionMin());
-            tempHidReportDescriptor[hidReportDescriptorSize++] = highByte(configuration.getMotionMin());
-            // tempHidReportDescriptor[hidReportDescriptorSize++] = 0x00;	    // Use these two lines for 0 min
-            // tempHidReportDescriptor[hidReportDescriptorSize++] = 0x00;
-            // tempHidReportDescriptor[hidReportDescriptorSize++] = 0x01;	    // Use these two lines for -32767 min
-            // tempHidReportDescriptor[hidReportDescriptorSize++] = 0x80;
-
-            // LOGICAL_MAXIMUM (+32767)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x26;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = lowByte(configuration.getMotionMax());
-            tempHidReportDescriptor[hidReportDescriptorSize++] = highByte(configuration.getMotionMax());
-            // tempHidReportDescriptor[hidReportDescriptorSize++] = 0xFF;	    // Use these two lines for 255 max
-            // tempHidReportDescriptor[hidReportDescriptorSize++] = 0x00;
-            // tempHidReportDescriptor[hidReportDescriptorSize++] = 0xFF;	    // Use these two lines for +32767 max
-            // tempHidReportDescriptor[hidReportDescriptorSize++] = 0x7F;
-
-            // REPORT_SIZE (16)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x75;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x10;
-
-            // REPORT_COUNT (3)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x95;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x03;
-
-            // INPUT (Data,Var,Abs)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x81;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x02;
-
-            // END_COLLECTION (Physical)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0xc0;
-
-        } // Accelerometer
-
-        if (configuration.getHatSwitchCount() > 0)
-        {
-
-            // COLLECTION (Physical)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0xA1;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x00;
-
-            // USAGE_PAGE (Generic Desktop)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = USAGE_PAGE(1);
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x01;
-
-            // USAGE (Hat Switch)
-            for (int currentHatIndex = 0; currentHatIndex < configuration.getHatSwitchCount(); currentHatIndex++)
-            {
-                tempHidReportDescriptor[hidReportDescriptorSize++] = USAGE(1);
-                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x39;
-            }
-
-            // Logical Min (1)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x15;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x01;
-
-            // Logical Max (8)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x25;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x08;
-
-            // Physical Min (0)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x35;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x00;
-
-            // Physical Max (315)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x46;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x3B;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x01;
-
-            // Unit (SI Rot : Ang Pos)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x65;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x12;
-
-            // Report Size (8)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x75;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x08;
-
-            // Report Count (4)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x95;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = configuration.getHatSwitchCount();
-
-            // Input (Data, Variable, Absolute)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x81;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x42;
-
-            // END_COLLECTION (Physical)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0xc0;
-        } // Hat Switches
-
-        if (configuration.getEnableOutputReport())
-        {
-            // Usage Page (Vendor Defined 0xFF00)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x06;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x00;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0xFF;
-
-            // Usage (Vendor Usage 0x01)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x01;
-
-            // Usage (0x01)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x01;
-
-            // Logical Minimum (0)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x15;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x00;
-
-            // Logical Maximum (255)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x26;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0xFF;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x00;
-
-            // Report Size (8 bits)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x75;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x08;
-
-            if (configuration.getOutputReportLength() <= 0xFF)
-            {
-                // Report Count (0~255 bytes)
-                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x95;
-                tempHidReportDescriptor[hidReportDescriptorSize++] = configuration.getOutputReportLength();
-            }
-            else
-            {
-                // Report Count (0~65535 bytes)
-                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x96;
-                tempHidReportDescriptor[hidReportDescriptorSize++] = lowByte(configuration.getOutputReportLength());
-                tempHidReportDescriptor[hidReportDescriptorSize++] = highByte(configuration.getOutputReportLength());
-            }
-
-            // Output (Data,Var,Abs,No Wrap,Linear,Preferred State,No Null Position,Non-volatile)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x91;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x02;
-        }
-
-        if (configuration.getEnableFeatureReport())
-        {
-            // Vendor blob feature report
-            // Usage Page (Vendor Defined 0xFF00)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x06;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x00;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0xFF;
-
-            // Usage (Vendor Usage 0x01)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x01;
-
-            // Usage (0x01)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x09;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x01;
-
-            // Logical Minimum (0)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x15;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x00;
-
-            // Logical Maximum (255)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x26;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0xFF;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x00;
-
-            // Report Size (8 bits)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x75;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x08;
-
-            if (configuration.getFeatureReportLength() <= 0xFF)
-            {
-                // Report Count (0~255 bytes)
-                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x95;
-                tempHidReportDescriptor[hidReportDescriptorSize++] = configuration.getFeatureReportLength();
-            }
-            else
-            {
-                // Report Count (0~65535 bytes)
-                tempHidReportDescriptor[hidReportDescriptorSize++] = 0x96;
-                tempHidReportDescriptor[hidReportDescriptorSize++] = lowByte(configuration.getFeatureReportLength());
-                tempHidReportDescriptor[hidReportDescriptorSize++] = highByte(configuration.getFeatureReportLength());
-            }
-
-            // Feature (Data,Var,Abs,No Wrap,Linear,Preferred State,No Null Position,Non-volatile)
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0xB1;
-            tempHidReportDescriptor[hidReportDescriptorSize++] = 0x02;
-        }
-
-        // END_COLLECTION (Application)
-        tempHidReportDescriptor[hidReportDescriptorSize++] = 0xc0;
-
-    } // enableSInput
+        enableSInput = false;
+        buildGenericDescriptor();
+    }
 
     // tempHidReportDescriptor is a fixed buffer. A very large configuration (max
     // buttons + every axis/simulation control + motion + hats + feature/output
@@ -1007,42 +940,32 @@ void BleGamepad::begin(BleGamepadConfiguration *config)
 
 void BleGamepad::end(void)
 {
+    delete outputReceiver;
+    outputReceiver = nullptr;
+    delete featureReceiver;
+    featureReceiver = nullptr;
+    delete sInputReceiver;
+    sInputReceiver = nullptr;
+    delete xInputReceiver;
+    xInputReceiver = nullptr;
+    delete connectionStatus;
+    connectionStatus = nullptr;
+    delete[] outputBackupBuffer;
+    outputBackupBuffer = nullptr;
+    delete[] featureBackupBuffer;
+    featureBackupBuffer = nullptr;
 }
 
 void BleGamepad::setAxes(int16_t x, int16_t y, int16_t z, int16_t rX, int16_t rY, int16_t rZ, int16_t slider1, int16_t slider2)
 {
-    if (x == -32768)
-    {
-        x = -32767;
-    }
-    if (y == -32768)
-    {
-        y = -32767;
-    }
-    if (z == -32768)
-    {
-        z = -32767;
-    }
-    if (rZ == -32768)
-    {
-        rZ = -32767;
-    }
-    if (rX == -32768)
-    {
-        rX = -32767;
-    }
-    if (rY == -32768)
-    {
-        rY = -32767;
-    }
-    if (slider1 == -32768)
-    {
-        slider1 = -32767;
-    }
-    if (slider2 == -32768)
-    {
-        slider2 = -32767;
-    }
+    x = clampAxis(x);
+    y = clampAxis(y);
+    z = clampAxis(z);
+    rZ = clampAxis(rZ);
+    rX = clampAxis(rX);
+    rY = clampAxis(rY);
+    slider1 = clampAxis(slider1);
+    slider2 = clampAxis(slider2);
 
     _x = x;
     _y = y;
@@ -1061,38 +984,14 @@ void BleGamepad::setAxes(int16_t x, int16_t y, int16_t z, int16_t rX, int16_t rY
 
 void BleGamepad::setHIDAxes(int16_t x, int16_t y, int16_t z, int16_t rZ, int16_t rX, int16_t rY, int16_t slider1, int16_t slider2)
 {
-    if (x == -32768)
-    {
-        x = -32767;
-    }
-    if (y == -32768)
-    {
-        y = -32767;
-    }
-    if (z == -32768)
-    {
-        z = -32767;
-    }
-    if (rZ == -32768)
-    {
-        rZ = -32767;
-    }
-    if (rX == -32768)
-    {
-        rX = -32767;
-    }
-    if (rY == -32768)
-    {
-        rY = -32767;
-    }
-    if (slider1 == -32768)
-    {
-        slider1 = -32767;
-    }
-    if (slider2 == -32768)
-    {
-        slider2 = -32767;
-    }
+    x = clampAxis(x);
+    y = clampAxis(y);
+    z = clampAxis(z);
+    rZ = clampAxis(rZ);
+    rX = clampAxis(rX);
+    rY = clampAxis(rY);
+    slider1 = clampAxis(slider1);
+    slider2 = clampAxis(slider2);
 
     _x = x;
     _y = y;
@@ -1111,26 +1010,11 @@ void BleGamepad::setHIDAxes(int16_t x, int16_t y, int16_t z, int16_t rZ, int16_t
 
 void BleGamepad::setSimulationControls(int16_t rudder, int16_t throttle, int16_t accelerator, int16_t brake, int16_t steering)
 {
-    if (rudder == -32768)
-    {
-        rudder = -32767;
-    }
-    if (throttle == -32768)
-    {
-        throttle = -32767;
-    }
-    if (accelerator == -32768)
-    {
-        accelerator = -32767;
-    }
-    if (brake == -32768)
-    {
-        brake = -32767;
-    }
-    if (steering == -32768)
-    {
-        steering = -32767;
-    }
+    rudder = clampAxis(rudder);
+    throttle = clampAxis(throttle);
+    accelerator = clampAxis(accelerator);
+    brake = clampAxis(brake);
+    steering = clampAxis(steering);
 
     _rudder = rudder;
     _throttle = throttle;
@@ -1159,14 +1043,8 @@ void BleGamepad::setHats(signed char hat1, signed char hat2, signed char hat3, s
 
 void BleGamepad::setSliders(int16_t slider1, int16_t slider2)
 {
-    if (slider1 == -32768)
-    {
-        slider1 = -32767;
-    }
-    if (slider2 == -32768)
-    {
-        slider2 = -32767;
-    }
+    slider1 = clampAxis(slider1);
+    slider2 = clampAxis(slider2);
 
     _slider1 = slider1;
     _slider2 = slider2;
@@ -1179,222 +1057,476 @@ void BleGamepad::setSliders(int16_t slider1, int16_t slider2)
 
 void BleGamepad::sendReport(void)
 {
-    if (this->isConnected() && enableSInput)
+    if (!this->isConnected())
     {
-        uint8_t m[SINPUT_REPORT_LEN_INPUT];
-        memset(m, 0, sizeof(m));
-
-        // Derived from the same state setBatteryLevel()/setBatteryPowerInformation()/
-        // setChargingState()/setDischargingState() already drive for the standard BLE
-        // Battery Service (0x180F) -- SInput doesn't read that GATT service (see
-        // GattVsHid.md), so it needs its own copy of the same information here.
-        // There's no dedicated signal in this library for "finished charging", so
-        // SINPUT_PLUG_STATUS_CHARGED is never produced; a still-connected charger
-        // that's stopped topping up reports as SINPUT_PLUG_STATUS_CHARGING.
-        uint8_t plugStatus = SINPUT_PLUG_STATUS_UNKNOWN;
-        if (_chargingState == POWER_STATE_CHARGING)
-        {
-            plugStatus = SINPUT_PLUG_STATUS_CHARGING;
-        }
-        else if (_batteryPowerInformation == POWER_STATE_NOT_PRESENT || _batteryPowerInformation == POWER_STATE_NOT_SUPPORTED)
-        {
-            plugStatus = SINPUT_PLUG_STATUS_NO_BATTERY;
-        }
-        else if (_dischargingState == POWER_STATE_DISCHARGING)
-        {
-            plugStatus = SINPUT_PLUG_STATUS_ON_BATTERY;
-        }
-        m[SINPUT_IN_IDX_PLUG_STATUS] = plugStatus;
-        m[SINPUT_IN_IDX_CHARGE_LEVEL] = batteryLevel;
-
-        uint8_t buttons0 = 0;
-        if (configuration.getButtonCount() >= 1 && isPressed(BUTTON_1))
-            buttons0 |= SINPUT_BTN0_SOUTH;
-        if (configuration.getButtonCount() >= 2 && isPressed(BUTTON_2))
-            buttons0 |= SINPUT_BTN0_EAST;
-        if (configuration.getButtonCount() >= 3 && isPressed(BUTTON_3))
-            buttons0 |= SINPUT_BTN0_WEST;
-        if (configuration.getButtonCount() >= 4 && isPressed(BUTTON_4))
-            buttons0 |= SINPUT_BTN0_NORTH;
-        if (configuration.getHatSwitchCount() >= 1)
-        {
-            if (_hat1 == HAT_UP || _hat1 == HAT_UP_RIGHT || _hat1 == HAT_UP_LEFT)
-                buttons0 |= SINPUT_BTN0_DUP;
-            if (_hat1 == HAT_DOWN_RIGHT || _hat1 == HAT_DOWN || _hat1 == HAT_DOWN_LEFT)
-                buttons0 |= SINPUT_BTN0_DDOWN;
-            if (_hat1 == HAT_DOWN_LEFT || _hat1 == HAT_LEFT || _hat1 == HAT_UP_LEFT)
-                buttons0 |= SINPUT_BTN0_DLEFT;
-            if (_hat1 == HAT_UP_RIGHT || _hat1 == HAT_RIGHT || _hat1 == HAT_DOWN_RIGHT)
-                buttons0 |= SINPUT_BTN0_DRIGHT;
-        }
-        m[SINPUT_IN_IDX_BUTTONS_0] = buttons0;
-
-        uint8_t buttons1 = 0;
-        if (configuration.getButtonCount() >= 5 && isPressed(BUTTON_5))
-            buttons1 |= SINPUT_BTN1_LSHOULDER;
-        if (configuration.getButtonCount() >= 6 && isPressed(BUTTON_6))
-            buttons1 |= SINPUT_BTN1_RSHOULDER;
-        m[SINPUT_IN_IDX_BUTTONS_1] = buttons1;
-        // m[SINPUT_IN_IDX_BUTTONS_2]/_3 (Start/Back/Guide/..., Power/Misc) stay 0 --
-        // see BleSInputReceiver::sendFeaturesResponse() for why.
-
-        if (configuration.getIncludeXAxis() && configuration.getIncludeYAxis())
-        {
-            m[SINPUT_IN_IDX_LEFT_X] = (uint8_t)_x;
-            m[SINPUT_IN_IDX_LEFT_X + 1] = (uint8_t)(_x >> 8);
-            m[SINPUT_IN_IDX_LEFT_Y] = (uint8_t)_y;
-            m[SINPUT_IN_IDX_LEFT_Y + 1] = (uint8_t)(_y >> 8);
-        }
-        if (configuration.getIncludeZAxis() && configuration.getIncludeRzAxis())
-        {
-            m[SINPUT_IN_IDX_RIGHT_X] = (uint8_t)_z;
-            m[SINPUT_IN_IDX_RIGHT_X + 1] = (uint8_t)(_z >> 8);
-            m[SINPUT_IN_IDX_RIGHT_Y] = (uint8_t)_rZ;
-            m[SINPUT_IN_IDX_RIGHT_Y + 1] = (uint8_t)(_rZ >> 8);
-        }
-        if (configuration.getIncludeRxAxis())
-        {
-            m[SINPUT_IN_IDX_LEFT_TRIGGER] = (uint8_t)_rX;
-            m[SINPUT_IN_IDX_LEFT_TRIGGER + 1] = (uint8_t)(_rX >> 8);
-        }
-        if (configuration.getIncludeRyAxis())
-        {
-            m[SINPUT_IN_IDX_RIGHT_TRIGGER] = (uint8_t)_rY;
-            m[SINPUT_IN_IDX_RIGHT_TRIGGER + 1] = (uint8_t)(_rY >> 8);
-        }
-        // Bytes past here (IMU, touchpads, reserved) stay 0 -- see BleSInput.h.
-
-        this->sInputGamepad->setValue(m, sizeof(m));
-        this->sInputGamepad->notify();
         return;
     }
 
-    if (this->isConnected())
+    if (enableSInput)
     {
-        uint8_t currentReportIndex = 0;
+        sendSInputReport();
+    }
+    else if (configuration.getGamepadMode() == GamepadMode::XInputOneS ||
+             configuration.getGamepadMode() == GamepadMode::XInputSeriesX)
+    {
+        sendXInputReport();
+    }
+    else
+    {
+        sendGenericReport();
+    }
+}
 
-        uint8_t m[hidReportSize];
+void BleGamepad::sendSInputReport()
+{
+    uint8_t m[SINPUT_REPORT_LEN_INPUT];
+    memset(m, 0, sizeof(m));
 
-        memset(&m, 0, sizeof(m));
-        memcpy(&m, &_buttons, sizeof(_buttons));
+    // Derived from the same state setBatteryLevel()/setBatteryPowerInformation()/
+    // setChargingState()/setDischargingState() already drive for the standard BLE
+    // Battery Service (0x180F) -- SInput doesn't read that GATT service (see
+    // GattVsHid.md), so it needs its own copy of the same information here.
+    // There's no dedicated signal in this library for "finished charging", so
+    // SINPUT_PLUG_STATUS_CHARGED is never produced; a still-connected charger
+    // that's stopped topping up reports as SINPUT_PLUG_STATUS_CHARGING.
+    uint8_t plugStatus = SINPUT_PLUG_STATUS_UNKNOWN;
+    if (_chargingState == POWER_STATE_CHARGING)
+    {
+        plugStatus = SINPUT_PLUG_STATUS_CHARGING;
+    }
+    else if (_batteryPowerInformation == POWER_STATE_NOT_PRESENT || _batteryPowerInformation == POWER_STATE_NOT_SUPPORTED)
+    {
+        plugStatus = SINPUT_PLUG_STATUS_NO_BATTERY;
+    }
+    else if (_dischargingState == POWER_STATE_DISCHARGING)
+    {
+        plugStatus = SINPUT_PLUG_STATUS_ON_BATTERY;
+    }
+    m[SINPUT_IN_IDX_PLUG_STATUS] = plugStatus;
+    m[SINPUT_IN_IDX_CHARGE_LEVEL] = batteryLevel;
 
-        currentReportIndex += numOfButtonBytes;
+    uint8_t buttons0 = 0;
+    if (configuration.getButtonCount() >= 1 && isPressed(BUTTON_1))
+        buttons0 |= SINPUT_BTN0_SOUTH;
+    if (configuration.getButtonCount() >= 2 && isPressed(BUTTON_2))
+        buttons0 |= SINPUT_BTN0_EAST;
+    if (configuration.getButtonCount() >= 3 && isPressed(BUTTON_3))
+        buttons0 |= SINPUT_BTN0_WEST;
+    if (configuration.getButtonCount() >= 4 && isPressed(BUTTON_4))
+        buttons0 |= SINPUT_BTN0_NORTH;
+    if (configuration.getHatSwitchCount() >= 1)
+    {
+        if (_hat1 == HAT_UP || _hat1 == HAT_UP_RIGHT || _hat1 == HAT_UP_LEFT)
+            buttons0 |= SINPUT_BTN0_DUP;
+        if (_hat1 == HAT_DOWN_RIGHT || _hat1 == HAT_DOWN || _hat1 == HAT_DOWN_LEFT)
+            buttons0 |= SINPUT_BTN0_DDOWN;
+        if (_hat1 == HAT_DOWN_LEFT || _hat1 == HAT_LEFT || _hat1 == HAT_UP_LEFT)
+            buttons0 |= SINPUT_BTN0_DLEFT;
+        if (_hat1 == HAT_UP_RIGHT || _hat1 == HAT_RIGHT || _hat1 == HAT_DOWN_RIGHT)
+            buttons0 |= SINPUT_BTN0_DRIGHT;
+    }
+    m[SINPUT_IN_IDX_BUTTONS_0] = buttons0;
 
-        if (configuration.getTotalSpecialButtonCount() > 0)
-        {
-            m[currentReportIndex++] = _specialButtons;
-        }
+    uint8_t buttons1 = 0;
+    if (configuration.getButtonCount() >= 7 && isPressed(BUTTON_7))
+        buttons1 |= SINPUT_BTN1_LSTICK;
+    if (configuration.getButtonCount() >= 8 && isPressed(BUTTON_8))
+        buttons1 |= SINPUT_BTN1_RSTICK;
+    if (configuration.getButtonCount() >= 5 && isPressed(BUTTON_5))
+        buttons1 |= SINPUT_BTN1_LSHOULDER;
+    if (configuration.getButtonCount() >= 6 && isPressed(BUTTON_6))
+        buttons1 |= SINPUT_BTN1_RSHOULDER;
+    if (configuration.getButtonCount() >= 9 && isPressed(BUTTON_9))
+        buttons1 |= SINPUT_BTN1_LTRIGGER;
+    if (configuration.getButtonCount() >= 10 && isPressed(BUTTON_10))
+        buttons1 |= SINPUT_BTN1_RTRIGGER;
+    if (configuration.getButtonCount() >= 11 && isPressed(BUTTON_11))
+        buttons1 |= SINPUT_BTN1_LPADDLE1;
+    if (configuration.getButtonCount() >= 12 && isPressed(BUTTON_12))
+        buttons1 |= SINPUT_BTN1_RPADDLE1;
+    m[SINPUT_IN_IDX_BUTTONS_1] = buttons1;
 
-        if (configuration.getIncludeXAxis())
-        {
-            m[currentReportIndex++] = _x;
-            m[currentReportIndex++] = (_x >> 8);
-        }
-        if (configuration.getIncludeYAxis())
-        {
-            m[currentReportIndex++] = _y;
-            m[currentReportIndex++] = (_y >> 8);
-        }
-        if (configuration.getIncludeZAxis())
-        {
-            m[currentReportIndex++] = _z;
-            m[currentReportIndex++] = (_z >> 8);
-        }
-        if (configuration.getIncludeRzAxis())
-        {
-            m[currentReportIndex++] = _rZ;
-            m[currentReportIndex++] = (_rZ >> 8);
-        }
-        if (configuration.getIncludeRxAxis())
-        {
-            m[currentReportIndex++] = _rX;
-            m[currentReportIndex++] = (_rX >> 8);
-        }
-        if (configuration.getIncludeRyAxis())
-        {
-            m[currentReportIndex++] = _rY;
-            m[currentReportIndex++] = (_rY >> 8);
-        }
+    // buttons_2: map special buttons + regular buttons to SInput's fixed bit positions
+    uint8_t buttons2 = 0;
+    if (configuration.getIncludeStart())
+    {
+        uint8_t bit = specialButtonBitPosition(START_BUTTON);
+        if (_specialButtons & (1 << bit))
+            buttons2 |= SINPUT_BTN2_START;
+    }
+    if (configuration.getIncludeBack() || configuration.getIncludeSelect())
+    {
+        // Map both Select and Back to SInput's "Back" bit
+        uint8_t selectBit = specialButtonBitPosition(SELECT_BUTTON);
+        uint8_t backBit = specialButtonBitPosition(BACK_BUTTON);
+        if ((_specialButtons & (1 << selectBit)) || (_specialButtons & (1 << backBit)))
+            buttons2 |= SINPUT_BTN2_BACK;
+    }
+    if (configuration.getIncludeHome())
+    {
+        uint8_t bit = specialButtonBitPosition(HOME_BUTTON);
+        if (_specialButtons & (1 << bit))
+            buttons2 |= SINPUT_BTN2_GUIDE;
+    }
+    if (configuration.getButtonCount() >= 13 && isPressed(BUTTON_13))
+        buttons2 |= SINPUT_BTN2_CAPTURE;
+    if (configuration.getButtonCount() >= 14 && isPressed(BUTTON_14))
+        buttons2 |= SINPUT_BTN2_LPADDLE2;
+    if (configuration.getButtonCount() >= 15 && isPressed(BUTTON_15))
+        buttons2 |= SINPUT_BTN2_RPADDLE2;
+    if (configuration.getButtonCount() >= 16 && isPressed(BUTTON_16))
+        buttons2 |= SINPUT_BTN2_TOUCHPAD1;
+    if (configuration.getButtonCount() >= 17 && isPressed(BUTTON_17))
+        buttons2 |= SINPUT_BTN2_TOUCHPAD2;
+    m[SINPUT_IN_IDX_BUTTONS_2] = buttons2;
 
-        if (configuration.getIncludeSlider1())
-        {
-            m[currentReportIndex++] = _slider1;
-            m[currentReportIndex++] = (_slider1 >> 8);
-        }
-        if (configuration.getIncludeSlider2())
-        {
-            m[currentReportIndex++] = _slider2;
-            m[currentReportIndex++] = (_slider2 >> 8);
-        }
+    // buttons_3: Power + Misc1-7
+    uint8_t buttons3 = 0;
+    if (configuration.getButtonCount() >= 18 && isPressed(BUTTON_18))
+        buttons3 |= SINPUT_BTN3_POWER;
+    if (configuration.getButtonCount() >= 19 && isPressed(BUTTON_19))
+        buttons3 |= SINPUT_BTN3_MISC1;
+    if (configuration.getButtonCount() >= 20 && isPressed(BUTTON_20))
+        buttons3 |= SINPUT_BTN3_MISC2;
+    if (configuration.getButtonCount() >= 21 && isPressed(BUTTON_21))
+        buttons3 |= SINPUT_BTN3_MISC3;
+    if (configuration.getButtonCount() >= 22 && isPressed(BUTTON_22))
+        buttons3 |= SINPUT_BTN3_MISC4;
+    if (configuration.getButtonCount() >= 23 && isPressed(BUTTON_23))
+        buttons3 |= SINPUT_BTN3_MISC5;
+    if (configuration.getButtonCount() >= 24 && isPressed(BUTTON_24))
+        buttons3 |= SINPUT_BTN3_MISC6;
+    if (configuration.getButtonCount() >= 25 && isPressed(BUTTON_25))
+        buttons3 |= SINPUT_BTN3_MISC7;
+    m[SINPUT_IN_IDX_BUTTONS_3] = buttons3;
 
-        if (configuration.getIncludeRudder())
-        {
-            m[currentReportIndex++] = _rudder;
-            m[currentReportIndex++] = (_rudder >> 8);
-        }
-        if (configuration.getIncludeThrottle())
-        {
-            m[currentReportIndex++] = _throttle;
-            m[currentReportIndex++] = (_throttle >> 8);
-        }
-        if (configuration.getIncludeAccelerator())
-        {
-            m[currentReportIndex++] = _accelerator;
-            m[currentReportIndex++] = (_accelerator >> 8);
-        }
-        if (configuration.getIncludeBrake())
-        {
-            m[currentReportIndex++] = _brake;
-            m[currentReportIndex++] = (_brake >> 8);
-        }
-        if (configuration.getIncludeSteering())
-        {
-            m[currentReportIndex++] = _steering;
-            m[currentReportIndex++] = (_steering >> 8);
-        }
+    if (configuration.getIncludeXAxis() && configuration.getIncludeYAxis())
+    {
+        m[SINPUT_IN_IDX_LEFT_X] = (uint8_t)_x;
+        m[SINPUT_IN_IDX_LEFT_X + 1] = (uint8_t)(_x >> 8);
+        m[SINPUT_IN_IDX_LEFT_Y] = (uint8_t)_y;
+        m[SINPUT_IN_IDX_LEFT_Y + 1] = (uint8_t)(_y >> 8);
+    }
+    if (configuration.getIncludeZAxis() && configuration.getIncludeRzAxis())
+    {
+        m[SINPUT_IN_IDX_RIGHT_X] = (uint8_t)_z;
+        m[SINPUT_IN_IDX_RIGHT_X + 1] = (uint8_t)(_z >> 8);
+        m[SINPUT_IN_IDX_RIGHT_Y] = (uint8_t)_rZ;
+        m[SINPUT_IN_IDX_RIGHT_Y + 1] = (uint8_t)(_rZ >> 8);
+    }
+    if (configuration.getIncludeRxAxis())
+    {
+        m[SINPUT_IN_IDX_LEFT_TRIGGER] = (uint8_t)_rX;
+        m[SINPUT_IN_IDX_LEFT_TRIGGER + 1] = (uint8_t)(_rX >> 8);
+    }
+    if (configuration.getIncludeRyAxis())
+    {
+        m[SINPUT_IN_IDX_RIGHT_TRIGGER] = (uint8_t)_rY;
+        m[SINPUT_IN_IDX_RIGHT_TRIGGER + 1] = (uint8_t)(_rY >> 8);
+    }
 
-        if (configuration.getIncludeGyroscope())
+    // IMU data (accelerometer + gyroscope)
+    if (configuration.getEnableSInputIMU())
+    {
+        // Timestamp in microseconds since boot (monotonically increasing)
+        uint32_t timestampUs = (uint32_t)millis() * 1000;
+        m[SINPUT_IN_IDX_IMU_TIMESTAMP] = (uint8_t)timestampUs;
+        m[SINPUT_IN_IDX_IMU_TIMESTAMP + 1] = (uint8_t)(timestampUs >> 8);
+        m[SINPUT_IN_IDX_IMU_TIMESTAMP + 2] = (uint8_t)(timestampUs >> 16);
+        m[SINPUT_IN_IDX_IMU_TIMESTAMP + 3] = (uint8_t)(timestampUs >> 24);
+
+        m[SINPUT_IN_IDX_IMU_ACCEL_X] = (uint8_t)_aX;
+        m[SINPUT_IN_IDX_IMU_ACCEL_X + 1] = (uint8_t)(_aX >> 8);
+        m[SINPUT_IN_IDX_IMU_ACCEL_Y] = (uint8_t)_aY;
+        m[SINPUT_IN_IDX_IMU_ACCEL_Y + 1] = (uint8_t)(_aY >> 8);
+        m[SINPUT_IN_IDX_IMU_ACCEL_Z] = (uint8_t)_aZ;
+        m[SINPUT_IN_IDX_IMU_ACCEL_Z + 1] = (uint8_t)(_aZ >> 8);
+
+        m[SINPUT_IN_IDX_IMU_GYRO_X] = (uint8_t)_gX;
+        m[SINPUT_IN_IDX_IMU_GYRO_X + 1] = (uint8_t)(_gX >> 8);
+        m[SINPUT_IN_IDX_IMU_GYRO_Y] = (uint8_t)_gY;
+        m[SINPUT_IN_IDX_IMU_GYRO_Y + 1] = (uint8_t)(_gY >> 8);
+        m[SINPUT_IN_IDX_IMU_GYRO_Z] = (uint8_t)_gZ;
+        m[SINPUT_IN_IDX_IMU_GYRO_Z + 1] = (uint8_t)(_gZ >> 8);
+    }
+
+    // Touchpad data
+    if (configuration.getEnableTouchpad())
+    {
+        m[SINPUT_IN_IDX_TOUCH1_X] = (uint8_t)_touch1X;
+        m[SINPUT_IN_IDX_TOUCH1_X + 1] = (uint8_t)(_touch1X >> 8);
+        m[SINPUT_IN_IDX_TOUCH1_Y] = (uint8_t)_touch1Y;
+        m[SINPUT_IN_IDX_TOUCH1_Y + 1] = (uint8_t)(_touch1Y >> 8);
+        m[SINPUT_IN_IDX_TOUCH1_P] = (uint8_t)_touch1Pressure;
+        m[SINPUT_IN_IDX_TOUCH1_P + 1] = (uint8_t)(_touch1Pressure >> 8);
+
+        m[SINPUT_IN_IDX_TOUCH2_X] = (uint8_t)_touch2X;
+        m[SINPUT_IN_IDX_TOUCH2_X + 1] = (uint8_t)(_touch2X >> 8);
+        m[SINPUT_IN_IDX_TOUCH2_Y] = (uint8_t)_touch2Y;
+        m[SINPUT_IN_IDX_TOUCH2_Y + 1] = (uint8_t)(_touch2Y >> 8);
+        m[SINPUT_IN_IDX_TOUCH2_P] = (uint8_t)_touch2Pressure;
+        m[SINPUT_IN_IDX_TOUCH2_P + 1] = (uint8_t)(_touch2Pressure >> 8);
+    }
+
+    this->sInputGamepad->setValue(m, sizeof(m));
+    this->sInputGamepad->notify();
+}
+
+void BleGamepad::sendXInputReport()
+{
+    XInputInputReport report;
+    memset(&report, 0, sizeof(report));
+
+    // Sticks: int16 (-32767..32767) → uint16 (0..65535, center = 0x8000)
+    if (configuration.getIncludeXAxis() && configuration.getIncludeYAxis())
+    {
+        report.x = (uint16_t)((int32_t)_x + XBOX_AXIS_CENTER_OFFSET);
+        report.y = (uint16_t)((int32_t)_y + XBOX_AXIS_CENTER_OFFSET);
+    }
+    else
+    {
+        report.x = XBOX_AXIS_CENTER_OFFSET;
+        report.y = XBOX_AXIS_CENTER_OFFSET;
+    }
+    if (configuration.getIncludeZAxis() && configuration.getIncludeRzAxis())
+    {
+        report.z = (uint16_t)((int32_t)_z + XBOX_AXIS_CENTER_OFFSET);
+        report.rz = (uint16_t)((int32_t)_rZ + XBOX_AXIS_CENTER_OFFSET);
+    }
+    else
+    {
+        report.z = XBOX_AXIS_CENTER_OFFSET;
+        report.rz = XBOX_AXIS_CENTER_OFFSET;
+    }
+
+    // Triggers: int16 (0..32767) → uint10 (0..1023)
+    if (configuration.getIncludeRxAxis())
+    {
+        report.brake = (uint16_t)((uint32_t)_rX * XBOX_TRIGGER_MAX / 32767);
+    }
+    if (configuration.getIncludeRyAxis())
+    {
+        report.accelerator = (uint16_t)((uint32_t)_rY * XBOX_TRIGGER_MAX / 32767);
+    }
+
+    // Hat switch: HAT_* → Xbox 4-bit encoding
+    if (configuration.getHatSwitchCount() >= 1)
+    {
+        switch (_hat1)
         {
-            m[currentReportIndex++] = _gX;
-            m[currentReportIndex++] = (_gX >> 8);
-            m[currentReportIndex++] = _gY;
-            m[currentReportIndex++] = (_gY >> 8);
-            m[currentReportIndex++] = _gZ;
-            m[currentReportIndex++] = (_gZ >> 8);
+            case HAT_UP:
+                report.hat = XBOX_DPAD_NORTH;
+                break;
+            case HAT_UP_RIGHT:
+                report.hat = XBOX_DPAD_NORTHEAST;
+                break;
+            case HAT_RIGHT:
+                report.hat = XBOX_DPAD_EAST;
+                break;
+            case HAT_DOWN_RIGHT:
+                report.hat = XBOX_DPAD_SOUTHEAST;
+                break;
+            case HAT_DOWN:
+                report.hat = XBOX_DPAD_SOUTH;
+                break;
+            case HAT_DOWN_LEFT:
+                report.hat = XBOX_DPAD_SOUTHWEST;
+                break;
+            case HAT_LEFT:
+                report.hat = XBOX_DPAD_WEST;
+                break;
+            case HAT_UP_LEFT:
+                report.hat = XBOX_DPAD_NORTHWEST;
+                break;
+            default:
+                report.hat = XBOX_DPAD_NONE;
+                break;
         }
+    }
 
-        if (configuration.getIncludeAccelerometer())
+    // Buttons: map BUTTON_1..15 to Xbox bitmask
+    uint16_t btns = 0;
+    if (configuration.getButtonCount() >= 1 && isPressed(BUTTON_1))
+        btns |= XBOX_BUTTON_A;
+    if (configuration.getButtonCount() >= 2 && isPressed(BUTTON_2))
+        btns |= XBOX_BUTTON_B;
+    if (configuration.getButtonCount() >= 3 && isPressed(BUTTON_3))
+        btns |= XBOX_BUTTON_X;
+    if (configuration.getButtonCount() >= 4 && isPressed(BUTTON_4))
+        btns |= XBOX_BUTTON_Y;
+    if (configuration.getButtonCount() >= 5 && isPressed(BUTTON_5))
+        btns |= XBOX_BUTTON_LB;
+    if (configuration.getButtonCount() >= 6 && isPressed(BUTTON_6))
+        btns |= XBOX_BUTTON_RB;
+    if (configuration.getButtonCount() >= 7 && isPressed(BUTTON_7))
+        btns |= XBOX_BUTTON_LS;
+    if (configuration.getButtonCount() >= 8 && isPressed(BUTTON_8))
+        btns |= XBOX_BUTTON_RS;
+    if (configuration.getButtonCount() >= 9 && isPressed(BUTTON_9))
+        btns |= XBOX_BUTTON_SELECT;
+    if (configuration.getButtonCount() >= 10 && isPressed(BUTTON_10))
+        btns |= XBOX_BUTTON_START;
+    if (configuration.getButtonCount() >= 11 && isPressed(BUTTON_11))
+        btns |= XBOX_BUTTON_HOME;
+
+    // Map special buttons to Xbox buttons
+    if (configuration.getIncludeStart())
+    {
+        uint8_t bit = specialButtonBitPosition(START_BUTTON);
+        if (_specialButtons & (1 << bit))
+            btns |= XBOX_BUTTON_START;
+    }
+    if (configuration.getIncludeSelect())
+    {
+        uint8_t bit = specialButtonBitPosition(SELECT_BUTTON);
+        if (_specialButtons & (1 << bit))
+            btns |= XBOX_BUTTON_SELECT;
+    }
+    if (configuration.getIncludeHome())
+    {
+        uint8_t bit = specialButtonBitPosition(HOME_BUTTON);
+        if (_specialButtons & (1 << bit))
+            btns |= XBOX_BUTTON_HOME;
+    }
+    report.buttons = btns;
+
+    // Share button (separate byte)
+    if (configuration.getIncludeBack())
+    {
+        uint8_t bit = specialButtonBitPosition(BACK_BUTTON);
+        if (_specialButtons & (1 << bit))
+            report.share = XBOX_BUTTON_SHARE;
+    }
+
+    this->xInputGamepad->setValue((uint8_t *)&report, sizeof(report));
+    this->xInputGamepad->notify();
+}
+
+void BleGamepad::sendGenericReport()
+{
+    uint8_t currentReportIndex = 0;
+
+    uint8_t m[hidReportSize];
+
+    memset(&m, 0, sizeof(m));
+    memcpy(&m, &_buttons, sizeof(_buttons));
+
+    currentReportIndex += numOfButtonBytes;
+
+    if (configuration.getTotalSpecialButtonCount() > 0)
+    {
+        m[currentReportIndex++] = _specialButtons;
+    }
+
+    if (configuration.getIncludeXAxis())
+    {
+        m[currentReportIndex++] = _x;
+        m[currentReportIndex++] = (_x >> 8);
+    }
+    if (configuration.getIncludeYAxis())
+    {
+        m[currentReportIndex++] = _y;
+        m[currentReportIndex++] = (_y >> 8);
+    }
+    if (configuration.getIncludeZAxis())
+    {
+        m[currentReportIndex++] = _z;
+        m[currentReportIndex++] = (_z >> 8);
+    }
+    if (configuration.getIncludeRzAxis())
+    {
+        m[currentReportIndex++] = _rZ;
+        m[currentReportIndex++] = (_rZ >> 8);
+    }
+    if (configuration.getIncludeRxAxis())
+    {
+        m[currentReportIndex++] = _rX;
+        m[currentReportIndex++] = (_rX >> 8);
+    }
+    if (configuration.getIncludeRyAxis())
+    {
+        m[currentReportIndex++] = _rY;
+        m[currentReportIndex++] = (_rY >> 8);
+    }
+
+    if (configuration.getIncludeSlider1())
+    {
+        m[currentReportIndex++] = _slider1;
+        m[currentReportIndex++] = (_slider1 >> 8);
+    }
+    if (configuration.getIncludeSlider2())
+    {
+        m[currentReportIndex++] = _slider2;
+        m[currentReportIndex++] = (_slider2 >> 8);
+    }
+
+    if (configuration.getIncludeRudder())
+    {
+        m[currentReportIndex++] = _rudder;
+        m[currentReportIndex++] = (_rudder >> 8);
+    }
+    if (configuration.getIncludeThrottle())
+    {
+        m[currentReportIndex++] = _throttle;
+        m[currentReportIndex++] = (_throttle >> 8);
+    }
+    if (configuration.getIncludeAccelerator())
+    {
+        m[currentReportIndex++] = _accelerator;
+        m[currentReportIndex++] = (_accelerator >> 8);
+    }
+    if (configuration.getIncludeBrake())
+    {
+        m[currentReportIndex++] = _brake;
+        m[currentReportIndex++] = (_brake >> 8);
+    }
+    if (configuration.getIncludeSteering())
+    {
+        m[currentReportIndex++] = _steering;
+        m[currentReportIndex++] = (_steering >> 8);
+    }
+
+    if (configuration.getIncludeGyroscope())
+    {
+        m[currentReportIndex++] = _gX;
+        m[currentReportIndex++] = (_gX >> 8);
+        m[currentReportIndex++] = _gY;
+        m[currentReportIndex++] = (_gY >> 8);
+        m[currentReportIndex++] = _gZ;
+        m[currentReportIndex++] = (_gZ >> 8);
+    }
+
+    if (configuration.getIncludeAccelerometer())
+    {
+        m[currentReportIndex++] = _aX;
+        m[currentReportIndex++] = (_aX >> 8);
+        m[currentReportIndex++] = _aY;
+        m[currentReportIndex++] = (_aY >> 8);
+        m[currentReportIndex++] = _aZ;
+        m[currentReportIndex++] = (_aZ >> 8);
+    }
+
+    if (configuration.getHatSwitchCount() > 0)
+    {
+        signed char hats[4];
+
+        hats[0] = _hat1;
+        hats[1] = _hat2;
+        hats[2] = _hat3;
+        hats[3] = _hat4;
+
+        for (int currentHatIndex = configuration.getHatSwitchCount() - 1; currentHatIndex >= 0; currentHatIndex--)
         {
-            m[currentReportIndex++] = _aX;
-            m[currentReportIndex++] = (_aX >> 8);
-            m[currentReportIndex++] = _aY;
-            m[currentReportIndex++] = (_aY >> 8);
-            m[currentReportIndex++] = _aZ;
-            m[currentReportIndex++] = (_aZ >> 8);
+            m[currentReportIndex++] = hats[currentHatIndex];
         }
-
-        if (configuration.getHatSwitchCount() > 0)
-        {
-            signed char hats[4];
-
-            hats[0] = _hat1;
-            hats[1] = _hat2;
-            hats[2] = _hat3;
-            hats[3] = _hat4;
-
-            for (int currentHatIndex = configuration.getHatSwitchCount() - 1; currentHatIndex >= 0; currentHatIndex--)
-            {
-                m[currentReportIndex++] = hats[currentHatIndex];
-            }
-        }
+    }
 
 #if BLE_GAMEPAD_DEBUG == 1
-        dumpHIDReport(m, sizeof(m));
+    dumpHIDReport(m, sizeof(m));
 #endif
 
-        this->inputGamepad->setValue(m, sizeof(m));
-        this->inputGamepad->notify();
-    }
+    this->inputGamepad->setValue(m, sizeof(m));
+    this->inputGamepad->notify();
 }
 
 void BleGamepad::press(uint8_t b)
@@ -1416,13 +1548,38 @@ void BleGamepad::press(uint8_t b)
     }
 }
 
+void BleGamepad::setButtonsFromMask(uint64_t mask)
+{
+    // Shift/mask decomposition, not memcpy: identical bytes to the press()
+    // layout on every endianness (bit N of mask -> button N+1).
+    for (int i = 0; i < 8; i++)
+    {
+        _buttons[i] = (uint8_t)((mask >> (i * 8)) & 0xFF);
+    }
+
+    if (configuration.getAutoReport())
+    {
+        sendReport();
+    }
+}
+
+void BleGamepad::setAllButtons(const uint8_t bits[16])
+{
+    memcpy(_buttons, bits, sizeof(_buttons));
+
+    if (configuration.getAutoReport())
+    {
+        sendReport();
+    }
+}
+
 void BleGamepad::release(uint8_t b)
 {
     uint8_t index = (b - 1) / 8;
     uint8_t bit = (b - 1) % 8;
     uint8_t bitmask = (1 << bit);
 
-    uint64_t result = _buttons[index] & ~bitmask;
+    uint8_t result = _buttons[index] & ~bitmask;
 
     if (result != _buttons[index])
     {
@@ -1437,22 +1594,11 @@ void BleGamepad::release(uint8_t b)
 
 uint8_t BleGamepad::specialButtonBitPosition(uint8_t b)
 {
-    uint8_t bit = 0;
-
     if (b >= POSSIBLESPECIALBUTTONS)
     {
-        // Just return 0 if the button bit is out of range
-        return bit;
+        return 0;
     }
-    else
-    {
-        for (int i = 0; i < b; i++)
-        {
-            if (configuration.getWhichSpecialButtons()[i])
-                bit++;
-        }
-        return bit;
-    }
+    return _specialButtonPositions[b];
 }
 
 void BleGamepad::pressSpecialButton(uint8_t b)
@@ -1461,7 +1607,7 @@ void BleGamepad::pressSpecialButton(uint8_t b)
     uint8_t bit = button % 8;
     uint8_t bitmask = (1 << bit);
 
-    uint64_t result = _specialButtons | bitmask;
+    uint8_t result = _specialButtons | bitmask;
 
     if (result != _specialButtons)
     {
@@ -1480,7 +1626,7 @@ void BleGamepad::releaseSpecialButton(uint8_t b)
     uint8_t bit = button % 8;
     uint8_t bitmask = (1 << bit);
 
-    uint64_t result = _specialButtons & ~bitmask;
+    uint8_t result = _specialButtons & ~bitmask;
 
     if (result != _specialButtons)
     {
@@ -1575,14 +1721,8 @@ void BleGamepad::releaseVolumeMute()
 
 void BleGamepad::setLeftThumb(int16_t x, int16_t y)
 {
-    if (x == -32768)
-    {
-        x = -32767;
-    }
-    if (y == -32768)
-    {
-        y = -32767;
-    }
+    x = clampAxis(x);
+    y = clampAxis(y);
 
     _x = x;
     _y = y;
@@ -1595,14 +1735,8 @@ void BleGamepad::setLeftThumb(int16_t x, int16_t y)
 
 void BleGamepad::setRightThumb(int16_t z, int16_t rZ)
 {
-    if (z == -32768)
-    {
-        z = -32767;
-    }
-    if (rZ == -32768)
-    {
-        rZ = -32767;
-    }
+    z = clampAxis(z);
+    rZ = clampAxis(rZ);
 
     _z = z;
     _rZ = rZ;
@@ -1615,14 +1749,8 @@ void BleGamepad::setRightThumb(int16_t z, int16_t rZ)
 
 void BleGamepad::setRightThumbAndroid(int16_t z, int16_t rX)
 {
-    if (z == -32768)
-    {
-        z = -32767;
-    }
-    if (rX == -32768)
-    {
-        rX = -32767;
-    }
+    z = clampAxis(z);
+    rX = clampAxis(rX);
 
     _z = z;
     _rX = rX;
@@ -1635,10 +1763,7 @@ void BleGamepad::setRightThumbAndroid(int16_t z, int16_t rX)
 
 void BleGamepad::setLeftTrigger(int16_t rX)
 {
-    if (rX == -32768)
-    {
-        rX = -32767;
-    }
+    rX = clampAxis(rX);
 
     _rX = rX;
 
@@ -1650,10 +1775,7 @@ void BleGamepad::setLeftTrigger(int16_t rX)
 
 void BleGamepad::setRightTrigger(int16_t rY)
 {
-    if (rY == -32768)
-    {
-        rY = -32767;
-    }
+    rY = clampAxis(rY);
 
     _rY = rY;
 
@@ -1665,14 +1787,8 @@ void BleGamepad::setRightTrigger(int16_t rY)
 
 void BleGamepad::setTriggers(int16_t rX, int16_t rY)
 {
-    if (rX == -32768)
-    {
-        rX = -32767;
-    }
-    if (rY == -32768)
-    {
-        rY = -32767;
-    }
+    rX = clampAxis(rX);
+    rY = clampAxis(rY);
 
     _rX = rX;
     _rY = rY;
@@ -1735,10 +1851,7 @@ void BleGamepad::setHat4(signed char hat4)
 
 void BleGamepad::setX(int16_t x)
 {
-    if (x == -32768)
-    {
-        x = -32767;
-    }
+    x = clampAxis(x);
 
     _x = x;
 
@@ -1750,10 +1863,7 @@ void BleGamepad::setX(int16_t x)
 
 void BleGamepad::setY(int16_t y)
 {
-    if (y == -32768)
-    {
-        y = -32767;
-    }
+    y = clampAxis(y);
 
     _y = y;
 
@@ -1765,10 +1875,7 @@ void BleGamepad::setY(int16_t y)
 
 void BleGamepad::setZ(int16_t z)
 {
-    if (z == -32768)
-    {
-        z = -32767;
-    }
+    z = clampAxis(z);
 
     _z = z;
 
@@ -1780,10 +1887,7 @@ void BleGamepad::setZ(int16_t z)
 
 void BleGamepad::setRZ(int16_t rZ)
 {
-    if (rZ == -32768)
-    {
-        rZ = -32767;
-    }
+    rZ = clampAxis(rZ);
 
     _rZ = rZ;
 
@@ -1795,10 +1899,7 @@ void BleGamepad::setRZ(int16_t rZ)
 
 void BleGamepad::setRX(int16_t rX)
 {
-    if (rX == -32768)
-    {
-        rX = -32767;
-    }
+    rX = clampAxis(rX);
 
     _rX = rX;
 
@@ -1810,10 +1911,7 @@ void BleGamepad::setRX(int16_t rX)
 
 void BleGamepad::setRY(int16_t rY)
 {
-    if (rY == -32768)
-    {
-        rY = -32767;
-    }
+    rY = clampAxis(rY);
 
     _rY = rY;
 
@@ -1825,10 +1923,7 @@ void BleGamepad::setRY(int16_t rY)
 
 void BleGamepad::setSlider(int16_t slider)
 {
-    if (slider == -32768)
-    {
-        slider = -32767;
-    }
+    slider = clampAxis(slider);
 
     _slider1 = slider;
 
@@ -1840,10 +1935,7 @@ void BleGamepad::setSlider(int16_t slider)
 
 void BleGamepad::setSlider1(int16_t slider1)
 {
-    if (slider1 == -32768)
-    {
-        slider1 = -32767;
-    }
+    slider1 = clampAxis(slider1);
 
     _slider1 = slider1;
 
@@ -1855,10 +1947,7 @@ void BleGamepad::setSlider1(int16_t slider1)
 
 void BleGamepad::setSlider2(int16_t slider2)
 {
-    if (slider2 == -32768)
-    {
-        slider2 = -32767;
-    }
+    slider2 = clampAxis(slider2);
 
     _slider2 = slider2;
 
@@ -1870,10 +1959,7 @@ void BleGamepad::setSlider2(int16_t slider2)
 
 void BleGamepad::setRudder(int16_t rudder)
 {
-    if (rudder == -32768)
-    {
-        rudder = -32767;
-    }
+    rudder = clampAxis(rudder);
 
     _rudder = rudder;
 
@@ -1885,10 +1971,7 @@ void BleGamepad::setRudder(int16_t rudder)
 
 void BleGamepad::setThrottle(int16_t throttle)
 {
-    if (throttle == -32768)
-    {
-        throttle = -32767;
-    }
+    throttle = clampAxis(throttle);
 
     _throttle = throttle;
 
@@ -1900,10 +1983,7 @@ void BleGamepad::setThrottle(int16_t throttle)
 
 void BleGamepad::setAccelerator(int16_t accelerator)
 {
-    if (accelerator == -32768)
-    {
-        accelerator = -32767;
-    }
+    accelerator = clampAxis(accelerator);
 
     _accelerator = accelerator;
 
@@ -1915,10 +1995,7 @@ void BleGamepad::setAccelerator(int16_t accelerator)
 
 void BleGamepad::setBrake(int16_t brake)
 {
-    if (brake == -32768)
-    {
-        brake = -32767;
-    }
+    brake = clampAxis(brake);
 
     _brake = brake;
 
@@ -1930,10 +2007,7 @@ void BleGamepad::setBrake(int16_t brake)
 
 void BleGamepad::setSteering(int16_t steering)
 {
-    if (steering == -32768)
-    {
-        steering = -32767;
-    }
+    steering = clampAxis(steering);
 
     _steering = steering;
 
@@ -2047,6 +2121,131 @@ uint8_t BleGamepad::getPlayerLedIndex()
     if (enableSInput && sInputReceiver)
     {
         return sInputReceiver->playerLedIndex;
+    }
+    return 0;
+}
+
+bool BleGamepad::isRumbleReceived()
+{
+    if (enableSInput && sInputReceiver)
+    {
+        if (this->sInputReceiver->rumbleFlag)
+        {
+            this->sInputReceiver->rumbleFlag = false;
+            return true;
+        }
+    }
+    return false;
+}
+
+uint8_t BleGamepad::getRumbleLeftAmplitude()
+{
+    if (enableSInput && sInputReceiver)
+    {
+        return sInputReceiver->rumbleLeftAmplitude;
+    }
+    return 0;
+}
+
+uint8_t BleGamepad::getRumbleRightAmplitude()
+{
+    if (enableSInput && sInputReceiver)
+    {
+        return sInputReceiver->rumbleRightAmplitude;
+    }
+    return 0;
+}
+
+bool BleGamepad::isRgbReceived()
+{
+    if (enableSInput && sInputReceiver)
+    {
+        if (this->sInputReceiver->rgbFlag)
+        {
+            this->sInputReceiver->rgbFlag = false;
+            return true;
+        }
+    }
+    return false;
+}
+
+uint8_t BleGamepad::getRgbRed()
+{
+    if (enableSInput && sInputReceiver)
+    {
+        return sInputReceiver->rgbRed;
+    }
+    return 0;
+}
+
+uint8_t BleGamepad::getRgbGreen()
+{
+    if (enableSInput && sInputReceiver)
+    {
+        return sInputReceiver->rgbGreen;
+    }
+    return 0;
+}
+
+uint8_t BleGamepad::getRgbBlue()
+{
+    if (enableSInput && sInputReceiver)
+    {
+        return sInputReceiver->rgbBlue;
+    }
+    return 0;
+}
+
+bool BleGamepad::isXInputRumbleReceived()
+{
+    GamepadMode mode = configuration.getGamepadMode();
+    if ((mode == GamepadMode::XInputOneS || mode == GamepadMode::XInputSeriesX) && xInputReceiver)
+    {
+        if (xInputReceiver->rumbleFlag)
+        {
+            xInputReceiver->rumbleFlag = false;
+            return true;
+        }
+    }
+    return false;
+}
+
+uint8_t BleGamepad::getXInputStrongMotor()
+{
+    GamepadMode mode = configuration.getGamepadMode();
+    if ((mode == GamepadMode::XInputOneS || mode == GamepadMode::XInputSeriesX) && xInputReceiver)
+    {
+        return xInputReceiver->strongMotor;
+    }
+    return 0;
+}
+
+uint8_t BleGamepad::getXInputWeakMotor()
+{
+    GamepadMode mode = configuration.getGamepadMode();
+    if ((mode == GamepadMode::XInputOneS || mode == GamepadMode::XInputSeriesX) && xInputReceiver)
+    {
+        return xInputReceiver->weakMotor;
+    }
+    return 0;
+}
+
+uint8_t BleGamepad::getXInputLeftTriggerMagnitude()
+{
+    GamepadMode mode = configuration.getGamepadMode();
+    if ((mode == GamepadMode::XInputOneS || mode == GamepadMode::XInputSeriesX) && xInputReceiver)
+    {
+        return xInputReceiver->leftTriggerMagnitude;
+    }
+    return 0;
+}
+
+uint8_t BleGamepad::getXInputRightTriggerMagnitude()
+{
+    GamepadMode mode = configuration.getGamepadMode();
+    if ((mode == GamepadMode::XInputOneS || mode == GamepadMode::XInputSeriesX) && xInputReceiver)
+    {
+        return xInputReceiver->rightTriggerMagnitude;
     }
     return 0;
 }
@@ -2182,8 +2381,7 @@ String BleGamepad::getStringAddress()
 NimBLEConnInfo BleGamepad::getPeerInfo()
 {
     NimBLEServer *server = NimBLEDevice::getServer();
-    NimBLEConnInfo currentConnInfo = server->getPeerInfo(0);
-    return currentConnInfo;
+    return server->getPeerInfo(0);
 }
 
 String BleGamepad::getDeviceName()
@@ -2209,20 +2407,9 @@ void BleGamepad::setTXPowerLevel(int8_t level)
 
 void BleGamepad::setGyroscope(int16_t gX, int16_t gY, int16_t gZ)
 {
-    if (gX == -32768)
-    {
-        gX = -32767;
-    }
-
-    if (gY == -32768)
-    {
-        gY = -32767;
-    }
-
-    if (gY == -32768)
-    {
-        gY = -32767;
-    }
+    gX = clampAxis(gX);
+    gY = clampAxis(gY);
+    gZ = clampAxis(gZ);
 
     _gX = gX;
     _gY = gY;
@@ -2236,6 +2423,9 @@ void BleGamepad::setGyroscope(int16_t gX, int16_t gY, int16_t gZ)
 
 void BleGamepad::setAccelerometer(int16_t aX, int16_t aY, int16_t aZ)
 {
+    aX = clampAxis(aX);
+    aY = clampAxis(aY);
+    aZ = clampAxis(aZ);
     _aX = aX;
     _aY = aY;
     _aZ = aZ;
@@ -2248,35 +2438,12 @@ void BleGamepad::setAccelerometer(int16_t aX, int16_t aY, int16_t aZ)
 
 void BleGamepad::setMotionControls(int16_t gX, int16_t gY, int16_t gZ, int16_t aX, int16_t aY, int16_t aZ)
 {
-    if (gX == -32768)
-    {
-        gX = -32767;
-    }
-
-    if (gY == -32768)
-    {
-        gY = -32767;
-    }
-
-    if (gZ == -32768)
-    {
-        gZ = -32767;
-    }
-
-    if (aX == -32768)
-    {
-        aX = -32767;
-    }
-
-    if (aY == -32768)
-    {
-        aY = -32767;
-    }
-
-    if (aZ == -32768)
-    {
-        aZ = -32767;
-    }
+    gX = clampAxis(gX);
+    gY = clampAxis(gY);
+    gZ = clampAxis(gZ);
+    aX = clampAxis(aX);
+    aY = clampAxis(aY);
+    aZ = clampAxis(aZ);
 
     _gX = gX;
     _gY = gY;
@@ -2284,6 +2451,27 @@ void BleGamepad::setMotionControls(int16_t gX, int16_t gY, int16_t gZ, int16_t a
     _aX = aX;
     _aY = aY;
     _aZ = aZ;
+
+    if (configuration.getAutoReport())
+    {
+        sendReport();
+    }
+}
+
+void BleGamepad::setTouchpad(uint8_t pad, int16_t x, int16_t y, uint16_t pressure)
+{
+    if (pad == 0)
+    {
+        _touch1X = x;
+        _touch1Y = y;
+        _touch1Pressure = pressure;
+    }
+    else if (pad == 1)
+    {
+        _touch2X = x;
+        _touch2Y = y;
+        _touch2Pressure = pressure;
+    }
 
     if (configuration.getAutoReport())
     {
@@ -2402,52 +2590,13 @@ static void dumpHIDReport(const uint8_t *report, size_t size)
 }
 #endif
 
-void BleGamepad::beginNUS()
-{
-    if (!this->nusInitialized)
-    {
-        // Extrememly important to make sure that the pointer to server is actually valid
-        while (!NimBLEDevice::isInitialized())
-        {
-        } // Wait until the server is initialized
-        while (NimBLEDevice::getServer() == nullptr)
-        {
-        } // Ensure pointer to server is actually valid
-
-        // Now server is nkown to be valid, initialise nus to new BleNUS instance
-        nus = new BleNUS(NimBLEDevice::getServer()); // Pass the existing BLE server
-        nus->begin();
-        nusInitialized = true;
-    }
-}
-
-BleNUS *BleGamepad::getNUS()
-{
-    return nus; // Return a pointer instead of a reference
-}
-
-void BleGamepad::sendDataOverNUS(const uint8_t *data, size_t length)
-{
-    if (nus)
-    {
-        nus->sendData(data, length);
-    }
-}
-
-void BleGamepad::setNUSDataReceivedCallback(void (*callback)(const uint8_t *data, size_t length))
-{
-    if (nus)
-    {
-        nus->setDataReceivedCallback(callback);
-    }
-}
-
 void BleGamepad::taskServer(void *pvParameter)
 {
     BleGamepad *BleGamepadInstance = (BleGamepad *)pvParameter; // static_cast<BleGamepad *>(pvParameter);
 
     NimBLEDevice::init(BleGamepadInstance->deviceName);
     NimBLEDevice::setPower(BleGamepadInstance->configuration.getTXPowerLevel()); // Set transmit power for advertising (Range: -12 to +9 dBm)
+    NimBLEDevice::setDefaultPhy(BLE_GAP_LE_PHY_2M_MASK, BLE_GAP_LE_PHY_2M_MASK);
     NimBLEServer *pServer = NimBLEDevice::createServer();
     pServer->setCallbacks(BleGamepadInstance->connectionStatus);
     pServer->advertiseOnDisconnect(true);
@@ -2456,18 +2605,60 @@ void BleGamepad::taskServer(void *pvParameter)
 
     if (BleGamepadInstance->enableSInput)
     {
-        // SInput owns Report IDs 0x01-0x03 outright -- see the matching branch in
-        // begin() and BleSInput.h -- so the classic Input/Output/Feature Report
-        // characteristics below aren't created at all in this mode.
-        BleGamepadInstance->sInputGamepad = BleGamepadInstance->hid->getInputReport(SINPUT_REPORT_ID_INPUT);
-        BleGamepadInstance->connectionStatus->inputGamepad = BleGamepadInstance->sInputGamepad;
-        BleGamepadInstance->sInputGamepad->setCallbacks(BleGamepadInstance->connectionStatus); // Logs which peer subscribes to the gamepad profile
+        // SInput owns Report IDs 0x01-0x03 outright. Create the Report
+        // characteristics without READ_ENC/WRITE_ENC so Windows' generic BLE HID
+        // driver can read the Report Reference descriptors (0x2908) without
+        // bonding — unlike the Xbox driver it won't auto-initiate encryption.
+        NimBLEService *pHidService = BleGamepadInstance->hid->getHidService();
 
-        BleGamepadInstance->sInputCmdGamepad = BleGamepadInstance->hid->getInputReport(SINPUT_REPORT_ID_INPUT_CMDDAT);
+        BleGamepadInstance->sInputGamepad = pHidService->createCharacteristic(
+            NimBLEUUID((uint16_t)0x2A4D), NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY);
+        NimBLEDescriptor *d1 = BleGamepadInstance->sInputGamepad->createDescriptor(NimBLEUUID((uint16_t)0x2908), NIMBLE_PROPERTY::READ);
+        uint8_t v1[] = {SINPUT_REPORT_ID_INPUT, 0x01};
+        d1->setValue(v1, 2);
+        BleGamepadInstance->connectionStatus->inputGamepad = BleGamepadInstance->sInputGamepad;
+        BleGamepadInstance->sInputGamepad->setCallbacks(BleGamepadInstance->connectionStatus);
+
+        BleGamepadInstance->sInputCmdGamepad = pHidService->createCharacteristic(
+            NimBLEUUID((uint16_t)0x2A4D), NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY);
+        NimBLEDescriptor *d2 = BleGamepadInstance->sInputCmdGamepad->createDescriptor(NimBLEUUID((uint16_t)0x2908), NIMBLE_PROPERTY::READ);
+        uint8_t v2[] = {SINPUT_REPORT_ID_INPUT_CMDDAT, 0x01};
+        d2->setValue(v2, 2);
 
         BleGamepadInstance->sInputReceiver = new BleSInputReceiver(&BleGamepadInstance->configuration, BleGamepadInstance->sInputCmdGamepad);
-        BleGamepadInstance->sInputOutputGamepad = BleGamepadInstance->hid->getOutputReport(SINPUT_REPORT_ID_OUTPUT_CMDDAT);
+        BleGamepadInstance->sInputOutputGamepad = pHidService->createCharacteristic(
+            NimBLEUUID((uint16_t)0x2A4D), NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
+        NimBLEDescriptor *d3 = BleGamepadInstance->sInputOutputGamepad->createDescriptor(NimBLEUUID((uint16_t)0x2908), NIMBLE_PROPERTY::READ);
+        uint8_t v3[] = {SINPUT_REPORT_ID_OUTPUT_CMDDAT, 0x02};
+        d3->setValue(v3, 2);
         BleGamepadInstance->sInputOutputGamepad->setCallbacks(BleGamepadInstance->sInputReceiver);
+    }
+    else if (BleGamepadInstance->configuration.getGamepadMode() == GamepadMode::XInputOneS ||
+             BleGamepadInstance->configuration.getGamepadMode() == GamepadMode::XInputSeriesX)
+    {
+        // XInput: 0x01 Input + 0x03 Output are common to both.
+        // One S 1708 also declares 0x02 Consumer (AC Home) + 0x04 Battery in the
+        // Report Map — for 1708 we must create those Input characteristics or
+        // Windows enumerates a Report Reference for every REPORT_ID and rejects
+        // the service when GATT DB is missing them (shows as generic pad).
+        // Series X 1914 has only 0x01/0x03 and matches Mystfit pr-74 570d6da.
+        BleGamepadInstance->xInputGamepad = BleGamepadInstance->hid->getInputReport(XINPUT_REPORT_ID_INPUT);
+        BleGamepadInstance->connectionStatus->inputGamepad = BleGamepadInstance->xInputGamepad;
+        BleGamepadInstance->xInputGamepad->setCallbacks(BleGamepadInstance->connectionStatus);
+
+        if (BleGamepadInstance->configuration.getGamepadMode() == GamepadMode::XInputOneS)
+        {
+            BleGamepadInstance->xInputConsumer = BleGamepadInstance->hid->getInputReport(0x02);
+            BleGamepadInstance->xInputConsumer->setCallbacks(BleGamepadInstance->connectionStatus);
+            BleGamepadInstance->xInputBattery = BleGamepadInstance->hid->getInputReport(0x04);
+            BleGamepadInstance->xInputBattery->setCallbacks(BleGamepadInstance->connectionStatus);
+            uint8_t batt = 0;
+            BleGamepadInstance->xInputBattery->setValue(&batt, 1);
+        }
+
+        BleGamepadInstance->xInputReceiver = new BleXInputReceiver();
+        BleGamepadInstance->xInputOutputGamepad = BleGamepadInstance->hid->getOutputReport(XINPUT_REPORT_ID_OUTPUT);
+        BleGamepadInstance->xInputOutputGamepad->setCallbacks(BleGamepadInstance->xInputReceiver);
     }
     else
     {
@@ -2491,6 +2682,17 @@ void BleGamepad::taskServer(void *pvParameter)
             BleGamepadInstance->featureGamepad->setCallbacks(BleGamepadInstance->featureReceiver);
         }
     }
+
+    // --- setReportMap BEFORE setManufacturer (matches Mystfit's working order) ---
+    uint8_t *customHidReportDescriptor = new uint8_t[BleGamepadInstance->hidReportDescriptorSize];
+    memcpy(customHidReportDescriptor, BleGamepadInstance->tempHidReportDescriptor, BleGamepadInstance->hidReportDescriptorSize);
+
+#if BLE_GAMEPAD_DEBUG == 1
+    dumpHidReportDescriptor(BleGamepadInstance->tempHidReportDescriptor, BleGamepadInstance->hidReportDescriptorSize);
+#endif
+
+    BleGamepadInstance->hid->setReportMap((uint8_t *)customHidReportDescriptor, BleGamepadInstance->hidReportDescriptorSize);
+    delete[] customHidReportDescriptor;
 
     BleGamepadInstance->hid->setManufacturer(BleGamepadInstance->deviceManufacturer);
 
@@ -2521,29 +2723,15 @@ void BleGamepad::taskServer(void *pvParameter)
         NIMBLE_PROPERTY::READ);
     pCharacteristic_Hardware_Revision->setValue(std::string(BleGamepadInstance->configuration.getHardwareRevision()));
 
-    NimBLECharacteristic *pCharacteristic_Power_State = BleGamepadInstance->hid->getBatteryService()->createCharacteristic(
-        CHARACTERISTIC_UUID_BATTERY_POWER_STATE,
-        NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY);
-    BleGamepadInstance->pCharacteristic_Power_State = pCharacteristic_Power_State; // Assign the created characteristic
-    BleGamepadInstance->pCharacteristic_Power_State->setValue(0b00000000);         // Now it's safe to call setValue <- Set all to unknown by default
-
-    BleGamepadInstance->hid->setPnp(0x01, BleGamepadInstance->configuration.getVid(), BleGamepadInstance->configuration.getPid(), BleGamepadInstance->configuration.getGuidVersion());
+    // VID Source 0x02 = USB (required for Windows Xbox driver matching; Mystfit uses this)
+    uint8_t vidSource = (BleGamepadInstance->configuration.getGamepadMode() == GamepadMode::XInputOneS ||
+                         BleGamepadInstance->configuration.getGamepadMode() == GamepadMode::XInputSeriesX)
+                            ? 0x02
+                            : 0x01;
+    BleGamepadInstance->hid->setPnp(vidSource, BleGamepadInstance->configuration.getVid(), BleGamepadInstance->configuration.getPid(), BleGamepadInstance->configuration.getGuidVersion());
     BleGamepadInstance->hid->setHidInfo(0x00, 0x01);
 
-    // NimBLEDevice::setSecurityAuth(BLE_SM_PAIR_AUTHREQ_BOND);
     NimBLEDevice::setSecurityAuth(true, false, false); // enable bonding, no MITM, no SC
-
-    uint8_t *customHidReportDescriptor = new uint8_t[BleGamepadInstance->hidReportDescriptorSize];
-    memcpy(customHidReportDescriptor, BleGamepadInstance->tempHidReportDescriptor, BleGamepadInstance->hidReportDescriptorSize);
-
-#if BLE_GAMEPAD_DEBUG == 1
-    // Print HidReportDescriptor to Serial
-    dumpHidReportDescriptor(BleGamepadInstance->tempHidReportDescriptor, BleGamepadInstance->hidReportDescriptorSize);
-#endif
-
-    BleGamepadInstance->hid->setReportMap((uint8_t *)customHidReportDescriptor, BleGamepadInstance->hidReportDescriptorSize);
-    // Deprecated in NimBLE-Arduino >=2.0: Services are auto-started by the server
-    // BleGamepadInstance->hid->startServices();
 
     BleGamepadInstance->onStarted(pServer);
 

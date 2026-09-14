@@ -1,17 +1,17 @@
 # GATT vs HID-over-GATT, and How Extra Features (RGB/Player LEDs, Rumble) Get to an App
 
-This library exposes the ESP32 over BLE in two distinct ways at once, and
-mixing them up is the source of most confusion about "why doesn't my game
-see the LED/rumble feature I added":
+This library exposes the ESP32 over BLE as a HID gamepad (HID-over-GATT).
+A previous revision also offered a second path — a private GATT service
+(NUS) for arbitrary bytes to/from a companion app — but that has been
+removed on this branch (see path C below). Mixing these paths up is the
+source of most confusion about "why doesn't my game see the LED/rumble
+feature I added":
 
 1. **HID-over-GATT (HOGP)** — the standard Bluetooth SIG profile that makes
    this device look like a real gamepad/joystick to the OS. This is what
    `BleGamepad`'s buttons/axes (Input Report), `setFeatureBuffer()`/
    `getFeatureBuffer()` (Feature Report), `getOutputBuffer()` (Output
    Report), and SInput mode (`setEnableSInput()`) all ride on.
-2. **A private GATT service (NUS)** — a plain custom BLE service with no HID
-   semantics at all, for arbitrary bytes to/from a companion app. This is
-   `beginNUS()`/`sendDataOverNUS()`.
 
 These two paths are reachable from completely different kinds of software on
 the host, which is the crux of this doc.
@@ -21,10 +21,10 @@ the host, which is the crux of this doc.
 Every BLE peripheral (this ESP32) exposes a tree of **services**, each
 containing **characteristics** a central (the host) can read, write, and/or
 subscribe to for notifications. This library's GATT server has several
-services: Generic Access, Device Information, Battery Service, the HID
-Service (`0x1812`), and — if `beginNUS()` is called — the Nordic UART
+services: Generic Access, Device Information, Battery Service, and the HID
+Service (`0x1812`). (A previous revision could also add the Nordic UART
 Service (`6e400001-...`, a vendor-defined 128-bit UUID, not a Bluetooth SIG
-standard service).
+standard service) — removed on this branch, see path C below.)
 
 Nothing about "GATT" implies "gamepad" or "input device" on its own — it's
 just a generic key/value RPC mechanism. What turns a GATT server into
@@ -136,7 +136,7 @@ Report `0x01` (mapped from the buttons/axes you already configure), a
 correct Features response on `0x02`, and Player LED handling on Output
 `0x03` — poll it with `bleGamepad.isPlayerLedReceived()` /
 `bleGamepad.getPlayerLedIndex()`, demonstrated in
-[examples/SInputPlayerLED](examples/SInputPlayerLED/SInputPlayerLED.ino).
+[examples/SInput/SInputPlayerLED](examples/SInput/SInputPlayerLED/SInputPlayerLED.ino).
 Haptics and RGB commands are accepted (the write succeeds) but not acted on
 — there's no rumble motor or RGB LED driven yet; see
 `BleSInputReceiver::onWrite()` for where to add one.
@@ -195,22 +195,26 @@ protocol, just not for SDL's SInput recognition.
   Report bytes; without one, `hid-generic` won't expose an `EV_FF` capable
   `/dev/input/eventN` at all.
 
-### C. Outside HID entirely (NUS)
+### C. Outside HID entirely (NUS via NuS-NimBLE-Serial)
 
-`beginNUS()` opens a second, ordinary GATT service with no HID semantics —
-free-form bytes, no Report Descriptor, no Report ID framing.
+A second, ordinary GATT service with no HID semantics — free-form bytes, no
+Report Descriptor, no Report ID framing — provided by the external
+[NuS-NimBLE-Serial](https://github.com/afpineda/NuS-NimBLE-Serial) library
+(CC BY 4.0, © Ángel Fernández Pineda; install from the Arduino Library
+Manager, not bundled here). This library's own hand-rolled NUS (`BleNUS`,
+`beginNUS()`/`sendDataOverNUS()`) was removed in favor of it; the two
+coexist on the same NimBLE stack and GATT server with no changes to either
+library. Reachable from any Nordic-UART-capable GATT client (companion app,
+BLE terminal, `bleak` script) but not from SDL/`hidapi`/any OS input API —
+same reachability split as the old built-in path, now maintained upstream.
 
-- Reachable from: any general-purpose GATT client — a companion
-  configuration app (mobile app, `bleak` script, etc.) connecting directly
-  over BLE.
-- Not reachable from: SDL, `hidapi`, or any OS input/joystick API — the
-  same input-plugin claiming described above means BlueZ's regular
-  `org.bluez.GattService1` D-Bus objects, which `bleak`/NUS clients rely on,
-  do not include the HID service, but NUS itself is unaffected and shows up
-  normally since it isn't part of that claimed service. A game reading
-  input via `hidraw` has no path to NUS at all — it would need its own,
-  separate GATT connection to this device alongside the HID one, which most
-  game engines have no support for.
+The setup is: start the gamepad with `delayAdvertising=true`, wait for the
+NimBLE server to exist, call `NuSerial.start(false)` (never `begin()` — its
+automatic advertising would stomp the HID advertising setup), then start
+advertising manually once for both services. Full sequence, gotchas, and the
+old-API mapping table: [docs/NuSCompatibility.md](docs/NuSCompatibility.md).
+Working sketches: [examples/NuS/](examples/NuS/) (diagnostics plus one
+bidirectional bridge per gamepad mode).
 
 ### Picking one
 
@@ -226,8 +230,9 @@ SInput imposes.
 
 If it's configuration/telemetry meant for a **separate companion app**
 (calibration, firmware info, arbitrary logging) that doesn't need to be
-synchronized with game input timing — NUS (path C) is simpler, since it has
-no report-length/ID constraints and doesn't require touching the HID Report
+synchronized with game input timing — a NUS-style path (path C, via the
+external NuS-NimBLE-Serial library) is simpler, since it has no
+report-length/ID constraints and doesn't require touching the HID Report
 Descriptor at all, and it can run alongside either A or B.
 
 ## Architecture summary
@@ -249,12 +254,8 @@ Game / App (SDL3, SInput hint on)
                                                 (BleFeatureReport.cpp etc.)
 
 
- Companion / config app
-     |
-     |  general-purpose GATT client (bleak, custom app)
-     v
- NUS Service (custom UUID)  <-------------  BLE  <-----  ESP32 (BleNUS)
- free-form bytes, no HID framing -- can run alongside either option above
+  Companion / config app path (NuS, via external NuS-NimBLE-Serial) --
+  runs on the same server alongside the HID Service above.
 ```
 
 The top path is what an SInput-aware game already reaches without any
@@ -280,9 +281,9 @@ constraints.
 - [BleSInput.h](BleSInput.h)/[BleSInput.cpp](BleSInput.cpp) — this library's
   SInput implementation, with every report offset documented against the
   reference driver's (ID-prefixed) indices.
-- [examples/SInputPlayerLED](examples/SInputPlayerLED/SInputPlayerLED.ino) —
+- [examples/SInput/SInputPlayerLED](examples/SInput/SInputPlayerLED/SInputPlayerLED.ino) —
   a basic SInput sketch using the onboard LED to show the Player LED index,
   with a battery ramp to test against too.
-- [examples/SInputPlayerLED/host_test/SDL3Testing.md](examples/SInputPlayerLED/host_test/SDL3Testing.md) —
+- [examples/SInput/host_test/SDL3Testing.md](examples/SInput/host_test/SDL3Testing.md) —
   testing that sketch end-to-end against a real SDL3 app on Linux, including
   a ready-to-run test program.

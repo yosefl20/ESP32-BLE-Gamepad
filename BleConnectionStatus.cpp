@@ -11,12 +11,22 @@ BleConnectionStatus::BleConnectionStatus(void)
 void BleConnectionStatus::onConnect(NimBLEServer *pServer, NimBLEConnInfo& connInfo)
 {
     NIMBLE_LOGD(LOG_TAG, "onConnect - Connected Address: %s", std::string(connInfo.getAddress()).c_str());
-    Serial.printf("[BLE] Device connecting: %s (handle %u, %u total connected)\n",
-                  std::string(connInfo.getAddress()).c_str(), connInfo.getConnHandle(), pServer->getConnectedCount());
     pServer->updateConnParams(connInfo.getConnHandle(), 6, 7, 0, 600);
 
-    // Keep advertising so additional centrals (e.g. a diagnostics client on the
-    // NUS service) can connect alongside whichever peer is already connected.
+    // A bonded central that reconnects may never fire onAuthenticationComplete
+    // (no new pairing ceremony: the link just re-encrypts with stored keys).
+    // Without this latch, `connected` stays false forever after any reboot and
+    // sendReport() silently drops every HID report while the serial side keeps
+    // replying `ok` - exactly the failure that looks like "joy.cpl is dead".
+    if (connInfo.isEncrypted() || connInfo.isBonded())
+    {
+        NIMBLE_LOGD(LOG_TAG, "onConnect - bonded/encrypted link, marking connected");
+        this->authenticatedConnHandles.insert(connInfo.getConnHandle());
+        this->connected = true;
+    }
+
+    // Keep advertising so additional centrals can connect alongside whichever
+    // peer is already connected.
     if (pServer->getConnectedCount() < CONFIG_BT_NIMBLE_MAX_CONNECTIONS)
     {
         NIMBLE_LOGD(LOG_TAG, "onConnect - Restarting advertising to allow additional connections");
@@ -40,7 +50,5 @@ void BleConnectionStatus::onAuthenticationComplete(NimBLEConnInfo& connInfo)
 
 void BleConnectionStatus::onSubscribe(NimBLECharacteristic *pCharacteristic, NimBLEConnInfo &connInfo, uint16_t subValue)
 {
-    const char *action = subValue == 0 ? "unsubscribed from" : "subscribed to";
-    Serial.printf("[BLE] %s %s the Gamepad HID input report (profile: gamepad)\n",
-                  std::string(connInfo.getAddress()).c_str(), action);
+    NIMBLE_LOGD(LOG_TAG, "onSubscribe: subValue=%d", subValue);
 }

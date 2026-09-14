@@ -25,7 +25,7 @@
 // that current 3.4.14 source, NOT the original PR, after a real mismatch there
 // was root-caused as the reason SDL always saw player_leds_supported=false --
 // see the "Known issue" section (now resolved) in
-// examples/SInputPlayerLED/host_test/SDL3Testing.md for the full story. If
+// examples/SInput/host_test/SDL3Testing.md for the full story. If
 // SDL's driver moves again, re-derive
 // against its actual current source, not this comment or the original PR.
 //
@@ -68,7 +68,7 @@
 #define SINPUT_FEAT_IDX_USAGE_MASK_0 13 // South, East, West, North, DUp, DDown, DLeft, DRight
 #define SINPUT_FEAT_IDX_USAGE_MASK_1 14 // StickL, StickR, LShoulder, RShoulder, LTrigger, RTrigger, LPaddle1, RPaddle1
 #define SINPUT_FEAT_IDX_USAGE_MASK_2 15 // Start, Back, Guide, Capture, LPaddle2, RPaddle2, TouchpadL, TouchpadR
-#define SINPUT_FEAT_IDX_USAGE_MASK_3 16 // Power, Misc4-10
+#define SINPUT_FEAT_IDX_USAGE_MASK_3 16 // Power, Misc1-7
 #define SINPUT_FEAT_IDX_TOUCHPAD_COUNT        17
 #define SINPUT_FEAT_IDX_TOUCHPAD_FINGER_COUNT 18
 // report[19..24]: 6-byte MAC-style serial SDL reads for its device serial string --
@@ -90,14 +90,6 @@
 // Joystick Input Report (0x01) payload offsets
 #define SINPUT_IN_IDX_PLUG_STATUS   0
 #define SINPUT_IN_IDX_CHARGE_LEVEL  1
-
-// SINPUT_IN_IDX_PLUG_STATUS values (SDL_hidapi_sinput.c's HandleStatePacket switch)
-#define SINPUT_PLUG_STATUS_UNKNOWN    0 // also anything SDL doesn't recognize
-#define SINPUT_PLUG_STATUS_NO_BATTERY 1 // wired / no battery -- SDL forces charge level to 0
-#define SINPUT_PLUG_STATUS_CHARGING   2
-#define SINPUT_PLUG_STATUS_CHARGED    3 // SDL forces charge level to 100
-#define SINPUT_PLUG_STATUS_ON_BATTERY 4
-
 #define SINPUT_IN_IDX_BUTTONS_0     2
 #define SINPUT_IN_IDX_BUTTONS_1     3
 #define SINPUT_IN_IDX_BUTTONS_2     4
@@ -108,8 +100,28 @@
 #define SINPUT_IN_IDX_RIGHT_Y       12
 #define SINPUT_IN_IDX_LEFT_TRIGGER  14
 #define SINPUT_IN_IDX_RIGHT_TRIGGER 16
-// Bytes 18-62 (IMU timestamp/accel/gyro, up to 2 touchpads, reserved) are left at 0 --
-// this library doesn't have motion or touch input to report through SInput yet.
+#define SINPUT_IN_IDX_IMU_TIMESTAMP 18
+#define SINPUT_IN_IDX_IMU_ACCEL_X   22
+#define SINPUT_IN_IDX_IMU_ACCEL_Y   24
+#define SINPUT_IN_IDX_IMU_ACCEL_Z   26
+#define SINPUT_IN_IDX_IMU_GYRO_X    28
+#define SINPUT_IN_IDX_IMU_GYRO_Y    30
+#define SINPUT_IN_IDX_IMU_GYRO_Z    32
+
+// Touchpad Input Report offsets (within the same 63-byte report)
+#define SINPUT_IN_IDX_TOUCH1_X  34
+#define SINPUT_IN_IDX_TOUCH1_Y  36
+#define SINPUT_IN_IDX_TOUCH1_P  38
+#define SINPUT_IN_IDX_TOUCH2_X  40
+#define SINPUT_IN_IDX_TOUCH2_Y  42
+#define SINPUT_IN_IDX_TOUCH2_P  44
+
+// SINPUT_IN_IDX_PLUG_STATUS values (SDL_hidapi_sinput.c's HandleStatePacket switch)
+#define SINPUT_PLUG_STATUS_UNKNOWN    0 // also anything SDL doesn't recognize
+#define SINPUT_PLUG_STATUS_NO_BATTERY 1 // wired / no battery -- SDL forces charge level to 0
+#define SINPUT_PLUG_STATUS_CHARGING   2
+#define SINPUT_PLUG_STATUS_CHARGED    3 // SDL forces charge level to 100
+#define SINPUT_PLUG_STATUS_ON_BATTERY 4
 
 // Digital button usage-mask bits, buttons_0 (payload byte SINPUT_IN_IDX_BUTTONS_0).
 //
@@ -132,18 +144,39 @@
 #define SINPUT_BTN0_DLEFT  (1 << 6)
 #define SINPUT_BTN0_DRIGHT (1 << 7)
 
-// buttons_1 (payload byte SINPUT_IN_IDX_BUTTONS_1) -- only shoulders are
-// mapped today. Same scan-order rule as buttons_0 above applies; these two
-// being the lowest 2 enabled bits in buttons_1 is what matters, not their
-// absolute bit position.
+// buttons_1 (payload byte SINPUT_IN_IDX_BUTTONS_1)
+#define SINPUT_BTN1_LSTICK   (1 << 0)
+#define SINPUT_BTN1_RSTICK   (1 << 1)
 #define SINPUT_BTN1_LSHOULDER (1 << 2)
 #define SINPUT_BTN1_RSHOULDER (1 << 3)
+#define SINPUT_BTN1_LTRIGGER (1 << 4)
+#define SINPUT_BTN1_RTRIGGER (1 << 5)
+#define SINPUT_BTN1_LPADDLE1 (1 << 6)
+#define SINPUT_BTN1_RPADDLE1 (1 << 7)
+
+// buttons_2 (payload byte SINPUT_IN_IDX_BUTTONS_2)
+#define SINPUT_BTN2_START    (1 << 0)
+#define SINPUT_BTN2_BACK     (1 << 1)
+#define SINPUT_BTN2_GUIDE    (1 << 2)
+#define SINPUT_BTN2_CAPTURE  (1 << 3)
+#define SINPUT_BTN2_LPADDLE2 (1 << 4)
+#define SINPUT_BTN2_RPADDLE2 (1 << 5)
+#define SINPUT_BTN2_TOUCHPAD1 (1 << 6)
+#define SINPUT_BTN2_TOUCHPAD2 (1 << 7)
+
+// buttons_3 (payload byte SINPUT_IN_IDX_BUTTONS_3) -- Power + Misc1-7
+#define SINPUT_BTN3_POWER (1 << 0)
+#define SINPUT_BTN3_MISC1 (1 << 1)
+#define SINPUT_BTN3_MISC2 (1 << 2)
+#define SINPUT_BTN3_MISC3 (1 << 3)
+#define SINPUT_BTN3_MISC4 (1 << 4)
+#define SINPUT_BTN3_MISC5 (1 << 5)
+#define SINPUT_BTN3_MISC6 (1 << 6)
+#define SINPUT_BTN3_MISC7 (1 << 7)
 
 // Handles the Output Report (0x03) this library's SInput mode receives commands on,
-// and owns the Input Report (0x02) it replies to a FEATURES request on. PlayerLED is
-// the only command actually acted on right now -- HAPTIC and JOYSTICKRGB are accepted
-// (the write succeeds) but not driven, since this library has no rumble motor or RGB
-// LED output today. See GattVsHid.md for extending this.
+// and owns the Input Report (0x02) it replies to a FEATURES request on. PlayerLED,
+// HAPTIC, and JOYSTICKRGB commands are acted on. See GattVsHid.md for extending this.
 class BleSInputReceiver : public NimBLECharacteristicCallbacks
 {
 public:
@@ -152,6 +185,18 @@ public:
 
     bool playerLedFlag = false;
     uint8_t playerLedIndex = 0;
+
+    // Rumble state (SInput Haptic command, type 2 = ERM simulation)
+    bool rumbleFlag = false;
+    uint8_t rumbleLeftAmplitude = 0;   // weak motor, 0-255
+    uint8_t rumbleRightAmplitude = 0;  // strong motor, 0-255
+
+    // RGB LED state (SInput JoystickRGB command, 6-bit 0..63 on the wire;
+    // hosts send e.g. 64 for #FFFFFF — scale to 8-bit via (v*255+31)/63)
+    bool rgbFlag = false;
+    uint8_t rgbRed = 0;
+    uint8_t rgbGreen = 0;
+    uint8_t rgbBlue = 0;
 
 private:
     BleGamepadConfiguration *configuration;

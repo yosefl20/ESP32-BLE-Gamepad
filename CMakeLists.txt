@@ -1,11 +1,11 @@
 set(SDK_SOURCES
-       "./BleConnectionStatus.cpp"
-       "./BleFeatureReport.cpp"
-       "./BleGamepad.cpp"
-       "./BleGamepadConfiguration.cpp"
-       "./BleNUS.cpp"
-       "./BleOutputReceiver.cpp"
-       "./BleSInput.cpp"
+       BleConnectionStatus.cpp
+       BleGamepad.cpp
+       BleOutputReceiver.cpp
+       BleXInput.cpp
+       BleFeatureReport.cpp
+       BleGamepadConfiguration.cpp
+       BleSInput.cpp
 )
 
 idf_component_register(SRCS ${SDK_SOURCES}
