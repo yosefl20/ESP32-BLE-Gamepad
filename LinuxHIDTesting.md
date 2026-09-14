@@ -190,7 +190,8 @@ logged in locally can open `/dev/input/event*` without being in `input` at
 all (the seat ACL is doing the work), while the identical account over SSH
 gets `Permission denied` unless it's also in the `input` group, which is a
 static permission that doesn't depend on having a seat. That's very likely
-what's different between your local testing on cylon and testing over SSH.
+what's different between testing at a local desktop login and testing the same
+box over SSH.
 
 ```bash
 evtest /dev/input/eventN   # find N via: cat /proc/bus/input/devices
@@ -281,7 +282,7 @@ which includes a `percentage:` line alongside `rechargeable`, `warning-level`,
 and `updated` (a timestamp confirming it's live, not a one-time cached read
 from pairing). To watch it change in the console as the firmware updates it
 — handy for confirming a battery-reporting sketch is actually working, e.g.
-[SetBatteryLevel.ino](examples/SetBatteryLevel/SetBatteryLevel.ino):
+[SInputPlayerLED.ino](examples/SInputPlayerLED/SInputPlayerLED.ino)'s ramp:
 
 ```bash
 watch -n1 "upower -i /org/freedesktop/UPower/devices/gaming_input_dev_14_2B_2F_EB_98_8A | grep percentage"
@@ -297,8 +298,9 @@ done
 ```
 
 This is independent of everything else in this doc — it works the same
-regardless of what the device's HID Report layout looks like, since it rides
-on `setBatteryLevel()`/the same standard Battery Service, not a HID Report at
+whether the device is running this library's classic configurable report or
+[SInput mode](examples/SInputPlayerLED/host_test/SDL3Testing.md), since both ride on
+`setBatteryLevel()`/the same standard Battery Service, not a HID Report at
 all. See [GattVsHid.md](GattVsHid.md) for how that fits together with
 everything else this library exposes over BLE.
 

@@ -5,6 +5,7 @@ set(SDK_SOURCES
        "./BleGamepadConfiguration.cpp"
        "./BleNUS.cpp"
        "./BleOutputReceiver.cpp"
+       "./BleSInput.cpp"
 )
 
 idf_component_register(SRCS ${SDK_SOURCES}
